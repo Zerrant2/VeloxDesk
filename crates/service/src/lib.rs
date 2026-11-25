@@ -29,8 +29,8 @@ pub use backends::{
 };
 pub use config::{HostArgs, HostConfig, PortablePaths, resolve_mic_output_device, resolve_portable_paths};
 pub use daemon::{
-    DesktopKind, ServiceStatus, detect_desktop, install_service, run_service_or_console, service_status,
-    uninstall_service, wait_for_shutdown,
+    DesktopKind, ServiceStatus, current_process_session_id, detect_desktop, install_service, run_service_or_console,
+    service_status, start_service, stop_service, supervise_session0_worker, uninstall_service, wait_for_shutdown,
 };
 pub use host::{
     HostEventCallback, HostStatusEvent, RunningHost, TransportAbr, TransportVideoSink, run_host,

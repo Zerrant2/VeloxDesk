@@ -193,7 +193,10 @@ mod win {
         match action {
             SystemPowerAction::Reboot => initiate_reboot(reason, delay_secs),
             SystemPowerAction::RebootSafeMode => {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let out = std::process::Command::new("bcdedit")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["/set", "{current}", "safeboot", "network"])
                     .output()
                     .map_err(CoreError::Io)?;

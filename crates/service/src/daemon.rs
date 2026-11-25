@@ -5,7 +5,9 @@ use std::fmt;
 use std::path::Path;
 
 use tokio::sync::watch;
-use veloxdesk_core_traits::{CoreError, Result};
+#[cfg(not(windows))]
+use veloxdesk_core_traits::CoreError;
+use veloxdesk_core_traits::Result;
 
 /// Service name registered with Windows SCM / Linux systemd.
 pub const SERVICE_NAME: &str = "VeloxDesk";
@@ -136,47 +138,52 @@ pub fn systemd_unit(bin_path: &Path, extra_args: &[String]) -> String {
     )
 }
 
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Build the Windows SCM `binPath` command line for `veloxdesk --host --service-run ...`.
 pub fn windows_service_command_line(bin_path: &Path, extra_args: &[String]) -> String {
     let mut cmd = format!("\"{}\" --host --service-run", bin_path.display());
     for a in extra_args {
         cmd.push(' ');
-        if a.contains(' ') {
-            cmd.push('"');
-            cmd.push_str(a);
-            cmd.push('"');
-        } else {
-            cmd.push_str(a);
-        }
+        cmd.push_str(&quote_windows_arg(a));
     }
     cmd
 }
 
-/// Install VeloxDesk as an OS system service (Windows SCM via `sc.exe`, or Linux `systemd` unit).
+/// Install or update VeloxDesk as an OS system service and start it.
 pub fn install_service(bin_path: &Path, extra_args: &[String]) -> Result<String> {
     #[cfg(windows)]
     {
-        let bin_cmd = windows_service_command_line(bin_path, extra_args);
-        let out = std::process::Command::new("sc.exe")
-            .args([
-                "create",
-                SERVICE_NAME,
-                &format!("binPath= {bin_cmd}"),
-                "start=",
-                "auto",
-                "DisplayName=",
-                "VeloxDesk Host Service",
-            ])
-            .output()
-            .map_err(CoreError::Io)?;
-        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() {
-            Ok(msg)
-        } else if msg.contains("Access is denied") || out.status.code() == Some(5) {
-            Err(CoreError::AccessDenied("installing Windows service requires Administrator privileges".into()))
-        } else {
-            Err(CoreError::platform(format!("sc create failed: {msg}")))
-        }
+        win_scm::install_service(bin_path, extra_args)
     }
     #[cfg(target_os = "linux")]
     {
@@ -198,22 +205,61 @@ pub fn install_service(bin_path: &Path, extra_args: &[String]) -> Result<String>
     }
 }
 
+/// Start the installed VeloxDesk system service.
+pub fn start_service() -> Result<String> {
+    #[cfg(windows)]
+    {
+        win_scm::start_service()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("systemctl")
+            .args(["start", "veloxdesk.service"])
+            .output()
+            .map_err(CoreError::Io)?;
+        if out.status.success() {
+            Ok("started veloxdesk.service".into())
+        } else {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(CoreError::platform(format!("systemctl start failed: {detail}")))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err(CoreError::unsupported("service start is not implemented on this OS"))
+    }
+}
+
+/// Stop the installed VeloxDesk system service.
+pub fn stop_service() -> Result<String> {
+    #[cfg(windows)]
+    {
+        win_scm::stop_service()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("systemctl")
+            .args(["stop", "veloxdesk.service"])
+            .output()
+            .map_err(CoreError::Io)?;
+        if out.status.success() {
+            Ok("stopped veloxdesk.service".into())
+        } else {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(CoreError::platform(format!("systemctl stop failed: {detail}")))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err(CoreError::unsupported("service stop is not implemented on this OS"))
+    }
+}
+
 /// Uninstall the VeloxDesk system service.
 pub fn uninstall_service() -> Result<String> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("sc.exe")
-            .args(["delete", SERVICE_NAME])
-            .output()
-            .map_err(CoreError::Io)?;
-        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() {
-            Ok(msg)
-        } else if msg.contains("Access is denied") || out.status.code() == Some(5) {
-            Err(CoreError::AccessDenied("uninstalling Windows service requires Administrator privileges".into()))
-        } else {
-            Err(CoreError::platform(format!("sc delete failed: {msg}")))
-        }
+        win_scm::uninstall_service()
     }
     #[cfg(target_os = "linux")]
     {
@@ -237,24 +283,7 @@ pub fn uninstall_service() -> Result<String> {
 pub fn service_status() -> Result<ServiceStatus> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("sc.exe")
-            .args(["query", SERVICE_NAME])
-            .output()
-            .map_err(CoreError::Io)?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() {
-            if out.status.code() == Some(1060) || text.contains("1060") {
-                return Ok(ServiceStatus::NotInstalled);
-            }
-            return Ok(ServiceStatus::Unknown(text.trim().to_string()));
-        }
-        if text.contains("RUNNING") {
-            Ok(ServiceStatus::Running)
-        } else if text.contains("STOPPED") {
-            Ok(ServiceStatus::Stopped)
-        } else {
-            Ok(ServiceStatus::Unknown(text.trim().to_string()))
-        }
+        win_scm::query_service_status()
     }
     #[cfg(target_os = "linux")]
     {
@@ -313,28 +342,70 @@ where
     }
 }
 
+/// Return the Windows Terminal Services session ID of the current process (`Some(0)` in SCM Session 0),
+/// or `None` on non-Windows platforms.
+pub fn current_process_session_id() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win_scm::current_process_session_id()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Supervise an interactive user-session worker (`winsta0\default`) from a Windows Session-0
+/// `LocalSystem` service, respawning on crash or active console session switch until `stop_rx` signals `true`.
+pub fn supervise_session0_worker(exe_path: &Path, child_args: &[String], stop_rx: watch::Receiver<bool>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        win_scm::supervise_session0_worker(exe_path, child_args, stop_rx)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, child_args, stop_rx);
+        Err(CoreError::unsupported("Session-0 worker supervision is only supported on Windows"))
+    }
+}
+
 #[cfg(windows)]
 mod win_scm {
     use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
     use std::ptr;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::watch;
     use veloxdesk_core_traits::{CoreError, Result};
     use windows_sys::Win32::Foundation::{
-        ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, GetLastError, NO_ERROR,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, GetLastError, HANDLE,
+        NO_ERROR, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
     };
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
     };
+    use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
     use windows_sys::Win32::System::Services::{
-        RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-        SetServiceStatus, StartServiceCtrlDispatcherW,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+        SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+        OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
 
-    use super::SERVICE_NAME;
+    use super::{SERVICE_NAME, ServiceStatus, quote_windows_arg, windows_service_command_line};
 
     type ServiceTask = Box<dyn FnOnce(watch::Receiver<bool>) -> Result<()> + Send + 'static>;
 
@@ -532,6 +603,379 @@ mod win_scm {
 
         Err(CoreError::platform(format!("StartServiceCtrlDispatcherW failed (Win32 error {err})")))
     }
+
+    struct ScHandleGuard(SC_HANDLE);
+
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by OpenSCManagerW or OpenServiceW.
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn query_service_status() -> Result<ServiceStatus> {
+        // SAFETY: Win32 SCM read-only status query with RAII handle cleanup.
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                let err = GetLastError();
+                if err == ERROR_ACCESS_DENIED {
+                    return Err(CoreError::AccessDenied("OpenSCManagerW access denied".into()));
+                }
+                return Err(CoreError::platform(format!("OpenSCManagerW failed (Win32 error {err})")));
+            }
+            let _scm_guard = ScHandleGuard(scm);
+
+            let name = wide_service_name();
+            let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+            if svc.is_null() {
+                let err = GetLastError();
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    return Ok(ServiceStatus::NotInstalled);
+                }
+                return Ok(ServiceStatus::Unknown(format!("OpenServiceW error {err}")));
+            }
+            let _svc_guard = ScHandleGuard(svc);
+
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc, &raw mut status) == 0 {
+                let err = GetLastError();
+                return Ok(ServiceStatus::Unknown(format!("QueryServiceStatus error {err}")));
+            }
+            Ok(match status.dwCurrentState {
+                SERVICE_RUNNING => ServiceStatus::Running,
+                SERVICE_STOPPED => ServiceStatus::Stopped,
+                SERVICE_START_PENDING => ServiceStatus::Unknown("start_pending".into()),
+                SERVICE_STOP_PENDING => ServiceStatus::Unknown("stop_pending".into()),
+                SERVICE_PAUSED => ServiceStatus::Unknown("paused".into()),
+                other => ServiceStatus::Unknown(format!("state {other}")),
+            })
+        }
+    }
+
+    fn run_sc(args: &[&str]) -> Result<std::process::Output> {
+        std::process::Command::new("sc.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(args)
+            .output()
+            .map_err(CoreError::Io)
+    }
+
+    fn sc_output_text(out: &std::process::Output) -> String {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stdout.is_empty() && !stderr.is_empty() {
+            format!("{stdout} | {stderr}")
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            stderr
+        }
+    }
+
+    fn is_access_denied(out: &std::process::Output, text: &str) -> bool {
+        out.status.code() == Some(ERROR_ACCESS_DENIED as i32) || text.contains("Access is denied")
+    }
+
+    fn wait_for_service_state(target_running: bool, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match query_service_status() {
+                Ok(ServiceStatus::Running) if target_running => break,
+                Ok(ServiceStatus::Stopped | ServiceStatus::NotInstalled) if !target_running => break,
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
+    pub(super) fn start_service() -> Result<String> {
+        let out = run_sc(&["start", SERVICE_NAME])?;
+        let msg = sc_output_text(&out);
+        if out.status.success() || out.status.code() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+            wait_for_service_state(true, Duration::from_millis(1500));
+            Ok(msg)
+        } else if is_access_denied(&out, &msg) {
+            Err(CoreError::AccessDenied("starting Windows service requires Administrator privileges".into()))
+        } else {
+            Err(CoreError::platform(format!("sc start failed (code {:?}): {msg}", out.status.code())))
+        }
+    }
+
+    pub(super) fn stop_service() -> Result<String> {
+        let out = run_sc(&["stop", SERVICE_NAME])?;
+        let msg = sc_output_text(&out);
+        if out.status.success()
+            || out.status.code() == Some(ERROR_SERVICE_NOT_ACTIVE as i32)
+            || out.status.code() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32)
+        {
+            Ok(msg)
+        } else if is_access_denied(&out, &msg) {
+            Err(CoreError::AccessDenied("stopping Windows service requires Administrator privileges".into()))
+        } else {
+            Err(CoreError::platform(format!("sc stop failed (code {:?}): {msg}", out.status.code())))
+        }
+    }
+
+    pub(super) fn install_service(bin_path: &Path, extra_args: &[String]) -> Result<String> {
+        let bin_cmd = windows_service_command_line(bin_path, extra_args);
+        let exists = !matches!(query_service_status()?, ServiceStatus::NotInstalled);
+        let out = if exists {
+            let _ = stop_service();
+            wait_for_service_state(false, Duration::from_secs(2));
+            run_sc(&[
+                "config",
+                SERVICE_NAME,
+                "binPath=",
+                &bin_cmd,
+                "start=",
+                "auto",
+                "DisplayName=",
+                "VeloxDesk Host Service",
+            ])?
+        } else {
+            run_sc(&[
+                "create",
+                SERVICE_NAME,
+                "binPath=",
+                &bin_cmd,
+                "start=",
+                "auto",
+                "DisplayName=",
+                "VeloxDesk Host Service",
+            ])?
+        };
+        let msg = sc_output_text(&out);
+        if !out.status.success() {
+            if is_access_denied(&out, &msg) {
+                return Err(CoreError::AccessDenied(
+                    "installing Windows service requires Administrator privileges".into(),
+                ));
+            }
+            let verb = if exists { "config" } else { "create" };
+            return Err(CoreError::platform(format!("sc {verb} failed (code {:?}): {msg}", out.status.code())));
+        }
+
+        let fail_out = run_sc(&[
+            "failure",
+            SERVICE_NAME,
+            "reset=",
+            "60",
+            "actions=",
+            "restart/3000/restart/3000/restart/5000",
+        ])?;
+        if !fail_out.status.success() {
+            let fail_msg = sc_output_text(&fail_out);
+            if is_access_denied(&fail_out, &fail_msg) {
+                return Err(CoreError::AccessDenied(
+                    "configuring Windows service recovery requires Administrator privileges".into(),
+                ));
+            }
+            tracing::warn!("sc failure configuration returned {:?}: {fail_msg}", fail_out.status.code());
+        }
+
+        let start_msg = start_service()?;
+        Ok(if msg.is_empty() { start_msg } else { msg })
+    }
+
+    pub(super) fn uninstall_service() -> Result<String> {
+        let _ = stop_service();
+        wait_for_service_state(false, Duration::from_secs(2));
+        let out = run_sc(&["delete", SERVICE_NAME])?;
+        let msg = sc_output_text(&out);
+        if out.status.success() {
+            Ok(msg)
+        } else if out.status.code() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            Ok("service already uninstalled".into())
+        } else if is_access_denied(&out, &msg) {
+            Err(CoreError::AccessDenied("uninstalling Windows service requires Administrator privileges".into()))
+        } else {
+            Err(CoreError::platform(format!("sc delete failed (code {:?}): {msg}", out.status.code())))
+        }
+    }
+
+    pub(super) fn current_process_session_id() -> Option<u32> {
+        let mut session_id = 0u32;
+        // SAFETY: `GetCurrentProcessId` + `ProcessIdToSessionId` write to stack `session_id`.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session_id) };
+        if ok != 0 { Some(session_id) } else { None }
+    }
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 kernel handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn sleep_interruptible(stop_rx: &watch::Receiver<bool>, total: Duration) -> bool {
+        let deadline = Instant::now() + total;
+        while Instant::now() < deadline {
+            if *stop_rx.borrow() {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(rem.min(Duration::from_millis(50)));
+        }
+        *stop_rx.borrow()
+    }
+
+    fn build_worker_command_line(exe_path: &Path, child_args: &[String]) -> Vec<u16> {
+        let mut cmd = format!("\"{}\"", exe_path.display());
+        for arg in child_args {
+            cmd.push(' ');
+            cmd.push_str(&quote_windows_arg(arg));
+        }
+        cmd.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn spawn_worker_in_session(exe_path: &Path, child_args: &[String], active_session_id: u32) -> Result<HandleGuard> {
+        const TOKEN_ACCESS: u32 =
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+
+        // SAFETY: Duplicates current LocalSystem token into a primary token stamped with `active_session_id`
+        // and spawns `exe_path` on `winsta0\default` with RAII handle cleanup on all paths.
+        unsafe {
+            let mut proc_tok: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS, &raw mut proc_tok) == 0 {
+                let err = GetLastError();
+                return Err(CoreError::platform(format!("OpenProcessToken failed (Win32 error {err})")));
+            }
+            let _proc_tok_guard = HandleGuard(proc_tok);
+
+            let mut primary_tok: HANDLE = ptr::null_mut();
+            if DuplicateTokenEx(
+                proc_tok,
+                TOKEN_ACCESS,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &raw mut primary_tok,
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(CoreError::platform(format!("DuplicateTokenEx failed (Win32 error {err})")));
+            }
+            let _primary_tok_guard = HandleGuard(primary_tok);
+
+            if SetTokenInformation(
+                primary_tok,
+                TokenSessionId,
+                (&raw const active_session_id).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(CoreError::platform(format!("SetTokenInformation(TokenSessionId) failed (Win32 error {err})")));
+            }
+
+            let exe_wide: Vec<u16> = exe_path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            let mut cmd_wide = build_worker_command_line(exe_path, child_args);
+            let mut desktop_wide: Vec<u16> = "winsta0\\default".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            si.lpDesktop = desktop_wide.as_mut_ptr();
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+            let created = CreateProcessAsUserW(
+                primary_tok,
+                exe_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                ptr::null(),
+                ptr::null(),
+                &raw const si,
+                &raw mut pi,
+            );
+            if created == 0 {
+                let err = GetLastError();
+                return Err(CoreError::platform(format!("CreateProcessAsUserW failed (Win32 error {err})")));
+            }
+            let _thread_guard = HandleGuard(pi.hThread);
+            Ok(HandleGuard(pi.hProcess))
+        }
+    }
+
+    pub(super) fn supervise_session0_worker(
+        exe_path: &Path,
+        child_args: &[String],
+        stop_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        while !*stop_rx.borrow() {
+            // SAFETY: WTSGetActiveConsoleSessionId takes no arguments.
+            let active_session = unsafe { WTSGetActiveConsoleSessionId() };
+            if active_session == 0 || active_session == 0xFFFF_FFFF {
+                if sleep_interruptible(&stop_rx, Duration::from_secs(1)) {
+                    break;
+                }
+                continue;
+            }
+
+            let child_proc = match spawn_worker_in_session(exe_path, child_args, active_session) {
+                Ok(proc_guard) => proc_guard,
+                Err(err) => {
+                    tracing::warn!("Session-0 worker spawn in session {active_session} failed: {err}");
+                    if sleep_interruptible(&stop_rx, Duration::from_secs(2)) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            loop {
+                // SAFETY: `child_proc.0` is a valid process handle owned by `HandleGuard`.
+                let wait_rc = unsafe { WaitForSingleObject(child_proc.0, 400) };
+                if *stop_rx.borrow() {
+                    if wait_rc != WAIT_OBJECT_0 {
+                        // SAFETY: Terminates and waits up to 2s for supervised child before RAII CloseHandle.
+                        unsafe {
+                            let _ = TerminateProcess(child_proc.0, 0);
+                            let _ = WaitForSingleObject(child_proc.0, 2_000);
+                        }
+                    }
+                    drop(child_proc);
+                    return Ok(());
+                }
+
+                if wait_rc == WAIT_OBJECT_0 {
+                    drop(child_proc);
+                    tracing::info!("Session-0 supervised worker exited; respawning after 2s");
+                    if sleep_interruptible(&stop_rx, Duration::from_secs(2)) {
+                        return Ok(());
+                    }
+                    break;
+                }
+
+                // SAFETY: WTSGetActiveConsoleSessionId takes no arguments.
+                let now_session = unsafe { WTSGetActiveConsoleSessionId() };
+                if now_session != active_session && now_session != 0 && now_session != 0xFFFF_FFFF {
+                    tracing::info!(
+                        "Active console session changed ({active_session} -> {now_session}); restarting worker"
+                    );
+                    // SAFETY: Terminates stale-session worker and waits up to 2s before RAII CloseHandle.
+                    unsafe {
+                        let _ = TerminateProcess(child_proc.0, 0);
+                        let _ = WaitForSingleObject(child_proc.0, 2_000);
+                    }
+                    drop(child_proc);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -548,13 +992,57 @@ mod tests {
         assert!(unit.contains("Restart=on-failure"));
 
         let win_cmd = windows_service_command_line(Path::new(r"C:\Program Files\VeloxDesk\veloxdesk.exe"), &[]);
-        assert!(win_cmd.contains("--host --service-run"));
+        assert_eq!(win_cmd, r#""C:\Program Files\VeloxDesk\veloxdesk.exe" --host --service-run"#);
     }
 
     #[test]
-    fn service_status_queries_cleanly() {
-        let st = service_status().expect("service_status should not panic");
+    fn windows_service_command_line_quotes_data_dir_with_spaces() {
+        let extra = vec![
+            "--data-dir".to_string(),
+            r"C:\Users\Foo Bar\AppData\Roaming\VeloxDesk".to_string(),
+        ];
+        let cmd = windows_service_command_line(Path::new(r"C:\Program Files\VeloxDesk\veloxdesk.exe"), &extra);
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\VeloxDesk\veloxdesk.exe" --host --service-run --data-dir "C:\Users\Foo Bar\AppData\Roaming\VeloxDesk""#
+        );
+
+        let trailing_slash = vec!["--data-dir".to_string(), r"C:\Users\Foo Bar\".to_string()];
+        let cmd_slash =
+            windows_service_command_line(Path::new(r"C:\VeloxDesk\veloxdesk.exe"), &trailing_slash);
+        assert_eq!(
+            cmd_slash,
+            r#""C:\VeloxDesk\veloxdesk.exe" --host --service-run --data-dir "C:\Users\Foo Bar\\""#
+        );
+    }
+
+    #[test]
+    fn service_status_and_session_id_query_cleanly() {
+        let st = service_status().expect("service_status via Win32 SCM should succeed");
+        assert!(
+            matches!(
+                st,
+                ServiceStatus::NotInstalled
+                    | ServiceStatus::Stopped
+                    | ServiceStatus::Running
+                    | ServiceStatus::Unknown(_)
+            ),
+            "unexpected status: {st:?}"
+        );
         assert!(!st.to_string().is_empty());
+
+        let sid = current_process_session_id();
+        #[cfg(windows)]
+        assert!(sid.is_some(), "current_process_session_id must return Some(id) on Windows");
+        #[cfg(not(windows))]
+        assert!(sid.is_none(), "current_process_session_id must return None on non-Windows");
+
+        let (_tx, rx) = watch::channel(true);
+        #[cfg(windows)]
+        supervise_session0_worker(Path::new(r"C:\VeloxDesk\veloxdesk.exe"), &[], rx)
+            .expect("pre-stopped supervise_session0_worker should exit immediately");
+        #[cfg(not(windows))]
+        assert!(supervise_session0_worker(Path::new("/usr/bin/veloxdesk"), &[], rx).is_err());
     }
 
     #[test]
