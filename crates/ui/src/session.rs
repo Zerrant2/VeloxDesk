@@ -9,8 +9,8 @@ use crate::connect::{UpdateUiState, format_device_id};
 use crate::i18n::tr;
 use crate::power::{PowerConfirmDialog, PowerConfirmOutcome, power_action_label};
 use crate::settings::{
-    AudioFrameLatency, AudioOutputDeviceItem, FpsCap, HostPrivacyMode, Language, Mode, PasswordMode, Present, Quality,
-    Scale, Settings, ThemePreference, VirtualMicInstallUiState,
+    AudioFrameLatency, AudioOutputDeviceItem, BackgroundServiceUiState, FpsCap, HostPrivacyMode, HostServiceUiStatus,
+    Language, Mode, PasswordMode, Present, Quality, Scale, Settings, ThemePreference, VirtualMicInstallUiState,
 };
 
 /// What the toolbar / settings window asks the application to do.
@@ -57,6 +57,13 @@ pub enum ToolbarAction {
     UpdateHostPolicy,
     RefreshAudioDevices,
     InstallVirtualMicDriver,
+    SetCloseToTray(bool),
+    SetLoginAutostart(bool),
+    InstallHostService,
+    StartHostService,
+    RestartHostService,
+    UninstallHostService,
+    RefreshHostService,
     Disconnect,
 }
 
@@ -612,6 +619,34 @@ pub fn settings_window_with_host_audio(
     audio_devices: &[AudioOutputDeviceItem],
     virtual_mic_state: &VirtualMicInstallUiState,
 ) -> Vec<ToolbarAction> {
+    settings_window_with_bg_service(
+        ctx,
+        open,
+        settings,
+        settings_path,
+        build_display,
+        update_state,
+        pw_status,
+        audio_devices,
+        virtual_mic_state,
+        &BackgroundServiceUiState::default(),
+    )
+}
+
+/// Full Settings window including Background & Service Autostart state (v0.7.0).
+#[allow(clippy::too_many_arguments)]
+pub fn settings_window_with_bg_service(
+    ctx: &egui::Context,
+    open: &mut bool,
+    settings: &mut Settings,
+    settings_path: Option<&Path>,
+    build_display: Option<&str>,
+    update_state: Option<&UpdateUiState>,
+    pw_status: Option<&str>,
+    audio_devices: &[AudioOutputDeviceItem],
+    virtual_mic_state: &VirtualMicInstallUiState,
+    bg_service_state: &BackgroundServiceUiState,
+) -> Vec<ToolbarAction> {
     let tab_id = egui::Id::unique("veloxdesk-settings-profile-tab");
     let pw_buf_id = egui::Id::unique("veloxdesk-settings-perm-pw-buf");
     let pw_err_id = egui::Id::unique("veloxdesk-settings-perm-pw-err");
@@ -635,13 +670,13 @@ pub fn settings_window_with_host_audio(
     egui::Window::new(t.settings_title)
         .id(egui::Id::unique("veloxdesk-settings"))
         .open(open)
-        .default_height(600.0)
+        .default_height(650.0)
         .resizable(false)
         .collapsible(false)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("veloxdesk-settings-scroll")
-                .max_height(580.0)
+                .max_height(640.0)
                 .show(ui, |ui| {
                     egui::Grid::new("veloxdesk-settings")
                         .num_columns(2)
@@ -1050,6 +1085,9 @@ pub fn settings_window_with_host_audio(
                     render_host_mic_routing_card(ui, settings, audio_devices, virtual_mic_state, &mut out);
 
                     ui.add_space(6.0);
+                    render_bg_service_card(ui, settings, bg_service_state, &mut out);
+
+                    ui.add_space(6.0);
                     ui.separator();
                     egui::Grid::new("veloxdesk-settings-about")
                         .num_columns(2)
@@ -1140,6 +1178,9 @@ pub fn settings_window_with_host_audio(
         if settings.require_accept != before.require_accept {
             out.push(ToolbarAction::SetRequireAccept(settings.require_accept));
         }
+        if settings.close_to_tray != before.close_to_tray {
+            out.push(ToolbarAction::SetCloseToTray(settings.close_to_tray));
+        }
         let host_policy_changed = settings.host_allow_input != before.host_allow_input
             || settings.host_allow_clipboard != before.host_allow_clipboard
             || settings.host_allow_file_transfer != before.host_allow_file_transfer
@@ -1198,6 +1239,117 @@ pub fn settings_window_with_host_audio(
         settings.save_to_or_default(settings_path);
     }
     out
+}
+
+fn render_bg_service_card(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    bg: &BackgroundServiceUiState,
+    out: &mut Vec<ToolbarAction>,
+) {
+    let t = tr(settings.language);
+    let pal = crate::theme::palette_for(ui);
+
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new(t.settings_bg_service_heading).strong())
+            .on_hover_text(t.tip_bg_service);
+        ui.add_space(2.0);
+
+        ui.checkbox(&mut settings.close_to_tray, t.settings_close_to_tray_cb)
+            .on_hover_text(t.tip_close_to_tray);
+
+        if cfg!(windows) {
+            let mut login_auto = bg.login_autostart;
+            if ui
+                .checkbox(&mut login_auto, t.settings_login_autostart_cb)
+                .on_hover_text(t.tip_login_autostart)
+                .changed()
+            {
+                out.push(ToolbarAction::SetLoginAutostart(login_auto));
+            }
+
+            let busy = bg.busy.is_some();
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(t.settings_service_status_label).on_hover_text(t.tip_bg_service);
+                match bg.service_status {
+                    HostServiceUiStatus::NotInstalled => {
+                        ui.colored_label(pal.muted, egui::RichText::new(t.service_badge_not_installed).strong());
+                    }
+                    HostServiceUiStatus::Stopped => {
+                        crate::icons::warning_widget(ui, 12.0, pal.warning);
+                        ui.colored_label(pal.warning, egui::RichText::new(t.service_badge_stopped).strong());
+                    }
+                    HostServiceUiStatus::Running => {
+                        crate::icons::check_widget(ui, 12.0, pal.success);
+                        ui.colored_label(pal.success, egui::RichText::new(t.service_badge_running).strong());
+                    }
+                }
+                if crate::icons::icon_small_button(ui, egui::vec2(24.0, 20.0), crate::icons::refresh_atom(12.0))
+                    .on_hover_text(t.refresh_btn)
+                    .clicked()
+                {
+                    out.push(ToolbarAction::RefreshHostService);
+                }
+                match bg.service_status {
+                    HostServiceUiStatus::NotInstalled => {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t.service_install_btn))
+                            .on_hover_text(t.tip_service_install)
+                            .clicked()
+                        {
+                            out.push(ToolbarAction::InstallHostService);
+                        }
+                    }
+                    HostServiceUiStatus::Stopped => {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t.service_start_btn))
+                            .on_hover_text(t.tip_service_install)
+                            .clicked()
+                        {
+                            out.push(ToolbarAction::StartHostService);
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t.service_uninstall_btn))
+                            .on_hover_text(t.tip_service_uninstall)
+                            .clicked()
+                        {
+                            out.push(ToolbarAction::UninstallHostService);
+                        }
+                    }
+                    HostServiceUiStatus::Running => {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t.service_restart_btn))
+                            .on_hover_text(t.tip_service_restart)
+                            .clicked()
+                        {
+                            out.push(ToolbarAction::RestartHostService);
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t.service_uninstall_btn))
+                            .on_hover_text(t.tip_service_uninstall)
+                            .clicked()
+                        {
+                            out.push(ToolbarAction::UninstallHostService);
+                        }
+                    }
+                }
+                if let Some(msg) = &bg.busy {
+                    ui.spinner();
+                    ui.weak(msg.as_str());
+                }
+            });
+
+            if let Some(err) = &bg.error {
+                ui.colored_label(pal.danger, err.as_str());
+            }
+            if !settings.has_permanent_password() && settings.trusted_peers.is_empty() {
+                ui.colored_label(pal.warning, egui::RichText::new(t.service_unattended_hint).small());
+            }
+        }
+    });
 }
 
 fn render_host_mic_routing_card(
@@ -2298,6 +2450,44 @@ mod tests {
             if cfg!(windows) {
                 assert!(shapes_contain_text(&out_green.shapes, t.vbcable_reinstall_btn));
                 assert!(shapes_contain_text(&out_green.shapes, t.vbcable_post_install_hint));
+            }
+        }
+    }
+
+    #[test]
+    fn bg_service_card_renders_statuses_and_buttons_en_and_ru() {
+        for lang in Language::ALL {
+            let t = tr(lang);
+            let ctx = egui::Context::default();
+            let mut settings = Settings { language: lang, ..Default::default() };
+
+            for (st, expected_badge, expected_btn) in [
+                (HostServiceUiStatus::NotInstalled, t.service_badge_not_installed, t.service_install_btn),
+                (HostServiceUiStatus::Stopped, t.service_badge_stopped, t.service_start_btn),
+                (HostServiceUiStatus::Running, t.service_badge_running, t.service_restart_btn),
+            ] {
+                let bg = BackgroundServiceUiState {
+                    login_autostart: true,
+                    service_status: st,
+                    busy: None,
+                    error: None,
+                };
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                        ..Default::default()
+                    },
+                    |ui| render_bg_service_card(ui, &mut settings, &bg, &mut actions),
+                );
+                out.textures_delta.clear();
+                assert!(shapes_contain_text(&out.shapes, t.settings_bg_service_heading));
+                assert!(shapes_contain_text(&out.shapes, t.settings_close_to_tray_cb));
+                if cfg!(windows) {
+                    assert!(shapes_contain_text(&out.shapes, expected_badge));
+                    assert!(shapes_contain_text(&out.shapes, expected_btn));
+                    assert!(shapes_contain_text(&out.shapes, t.service_unattended_hint));
+                }
             }
         }
     }

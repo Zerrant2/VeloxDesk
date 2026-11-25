@@ -22,14 +22,15 @@ use veloxdesk_render::winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use veloxdesk_render::winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use veloxdesk_render::{RenderBreakdown, SurfaceOptions, VideoSurface, egui};
 use veloxdesk_ui::{
-    AcceptDecision, AcceptPrompt, AudioOutputDeviceItem, ChatAction, ChatWindow, ConnectAction, ConnectScreen,
-    ConnectTarget, FileAction, FileManagerWindow, Language, Mode, PasswordAction, PasswordMode, PasswordPrompt,
-    Present, ReconnectAction, ReconnectBannerState, ReconnectOverlay, SessionInfo, SessionToolbar, Settings,
-    TailscaleInfo, TerminalAction, TerminalWindow, ToolbarAction, TunnelAction, TunnelSpec, TunnelsWindow,
-    UpdateUiState, VirtualMicInstallUiState, format_device_id, parse_rendezvous_addr_i18n, parse_target_i18n,
-    settings_window_with_host_audio, tr,
+    AcceptDecision, AcceptPrompt, AudioOutputDeviceItem, BackgroundServiceUiState, ChatAction, ChatWindow,
+    ConnectAction, ConnectScreen, ConnectTarget, FileAction, FileManagerWindow, HostServiceUiStatus, Language, Mode,
+    PasswordAction, PasswordMode, PasswordPrompt, Present, ReconnectAction, ReconnectBannerState, ReconnectOverlay,
+    SessionInfo, SessionToolbar, Settings, TailscaleInfo, TerminalAction, TerminalWindow, ToolbarAction, TunnelAction,
+    TunnelSpec, TunnelsWindow, UpdateUiState, VirtualMicInstallUiState, format_device_id, parse_rendezvous_addr_i18n,
+    parse_target_i18n, settings_window_with_bg_service, tr,
 };
 
+use crate::autostart::{self, ServiceManageEvent, ServiceManageOp, SingleInstanceGuard};
 use crate::embedded_host::{self, EmbeddedHostAuthOpts, EmbeddedHostEvent, EmbeddedHostHandle};
 use crate::input::{self, RelativeAccum, WheelAccum};
 use crate::latest::Latest;
@@ -90,6 +91,7 @@ pub enum UserEvent {
     PasswordHashed { seq: u64, result: Result<String, String> },
     AudioDevices(Vec<AudioOutputDeviceItem>),
     VirtualMic(VirtualMicEvent),
+    ServiceManage(ServiceManageEvent),
 }
 
 #[derive(Debug, Clone)]
@@ -301,7 +303,7 @@ fn should_skip_session_repaint(
     }
 }
 
-/// Viewer-side CLI overrides for M2/M4 P2P, E2EE, tunnels, and portable mode.
+/// Viewer-side CLI overrides for M2/M4 P2P, E2EE, tunnels, portable mode, and silent startup.
 #[derive(Debug, Clone, Default)]
 pub struct ViewerCliOpts {
     pub rendezvous: Option<String>,
@@ -309,6 +311,17 @@ pub struct ViewerCliOpts {
     pub relay_only: bool,
     pub tunnels: Vec<TunnelSpec>,
     pub settings_path: Option<std::path::PathBuf>,
+    pub start_minimized: bool,
+    pub portable: bool,
+}
+
+fn should_hide_to_tray_on_close(
+    is_windows: bool,
+    close_to_tray: bool,
+    has_tray: bool,
+    is_gui_launch: bool,
+) -> bool {
+    is_windows && close_to_tray && has_tray && is_gui_launch
 }
 
 const AUTO_RECONNECT_MAX_SECS: u64 = 300;
@@ -490,6 +503,9 @@ pub struct App {
     pw_hash_seq: u64,
     audio_devices: Vec<AudioOutputDeviceItem>,
     virtual_mic_state: VirtualMicInstallUiState,
+    bg_service_state: BackgroundServiceUiState,
+    is_gui_launch: bool,
+    instance_guard: Option<SingleInstanceGuard>,
     tray: Option<TrayHandle>,
     files: FileManagerWindow,
     terminal: TerminalWindow,
@@ -539,6 +555,7 @@ impl App {
         connect.device_id = crate::device_id_label();
         connect.settings_path = viewer_opts.settings_path.clone();
         connect.build_display = env!("VELOXDESK_BUILD_DISPLAY").to_string();
+        let is_gui_launch = matches!(launch, Launch::Gui);
         let past = Instant::now() - Duration::from_secs(1);
         Self {
             launch: Some(launch),
@@ -561,6 +578,9 @@ impl App {
             pw_hash_seq: 0,
             audio_devices: Vec::new(),
             virtual_mic_state: VirtualMicInstallUiState::Idle,
+            bg_service_state: BackgroundServiceUiState::default(),
+            is_gui_launch,
+            instance_guard: None,
             tray: None,
             files: FileManagerWindow::default(),
             terminal: TerminalWindow::default(),
@@ -590,6 +610,22 @@ impl App {
             settings,
             exit_code: 0,
         }
+    }
+
+    pub fn set_instance_guard(&mut self, guard: SingleInstanceGuard) {
+        self.instance_guard = Some(guard);
+    }
+
+    fn resolve_data_dir(&self) -> PathBuf {
+        if self.viewer_opts.portable {
+            return crate::portable_dir();
+        }
+        self.viewer_opts
+            .settings_path
+            .as_ref()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .or_else(|| Settings::default_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)))
+            .unwrap_or_else(crate::portable_dir)
     }
 
     fn effective_perm_phc(&self) -> Option<String> {
@@ -654,6 +690,11 @@ impl App {
 
     fn refresh_host_status_label(&mut self) {
         let t = tr(self.settings.language);
+        if self.bg_service_state.service_status == HostServiceUiStatus::Running && self.embedded_host.is_none() {
+            self.connect.host_running = true;
+            self.connect.host_status = t.host_service_active.into();
+            return;
+        }
         if !self.connect.host_running {
             self.connect.host_status = if self.embedded_host.is_some() {
                 t.host_starting.into()
@@ -746,6 +787,15 @@ impl App {
         if self.embedded_host.is_some() {
             return;
         }
+        let svc_status = autostart::query_host_service_ui_status();
+        self.bg_service_state.service_status = svc_status;
+        if svc_status == HostServiceUiStatus::Running {
+            self.connect.host_running = true;
+            self.connect.host_error = None;
+            self.connect.host_status = tr(self.settings.language).host_service_active.into();
+            autostart::spawn_refresh_service_status(self.proxy.clone());
+            return;
+        }
         let t = tr(self.settings.language);
         let rendezvous = match self.resolve_rendezvous() {
             Ok(r) => r,
@@ -822,6 +872,28 @@ impl App {
             let items: Vec<AudioOutputDeviceItem> = Vec::new();
             let _ = proxy.send_event(UserEvent::AudioDevices(items));
         });
+    }
+
+    fn refresh_bg_service_state(&mut self) {
+        self.bg_service_state.login_autostart = autostart::is_login_autostart_enabled();
+        autostart::spawn_refresh_service_status(self.proxy.clone());
+    }
+
+    fn run_service_op_uac(&mut self, op: ServiceManageOp) {
+        if self.bg_service_state.busy.is_some() {
+            return;
+        }
+        self.save_settings();
+        if !matches!(op, ServiceManageOp::Uninstall) {
+            // Release UDP :21118 and IPC :21119 BEFORE UAC installs/starts the Windows Service!
+            self.stop_embedded_host();
+        }
+        let msg = tr(self.settings.language).service_waiting_uac.to_string();
+        if autostart::spawn_service_manage_op(op, self.proxy.clone()) {
+            self.bg_service_state.busy = Some(msg);
+            self.bg_service_state.error = None;
+            self.request_redraw();
+        }
     }
 
     fn start_virtual_mic_install(&mut self) {
@@ -1349,6 +1421,7 @@ impl App {
             ToolbarAction::OpenSettings => {
                 self.settings_open = true;
                 self.refresh_audio_devices_bg();
+                self.refresh_bg_service_state();
             }
             ToolbarAction::CheckForUpdates => {
                 self.check_for_updates_bg(true);
@@ -1432,6 +1505,50 @@ impl App {
             ToolbarAction::InstallVirtualMicDriver => {
                 self.start_virtual_mic_install();
             }
+            ToolbarAction::SetCloseToTray(enable) => {
+                self.settings.close_to_tray = enable;
+                self.save_settings();
+            }
+            ToolbarAction::SetLoginAutostart(enable) => {
+                match autostart::set_login_autostart(enable, self.viewer_opts.portable) {
+                    Ok(()) => {
+                        self.bg_service_state.login_autostart = enable;
+                        self.bg_service_state.error = None;
+                    }
+                    Err(err) => {
+                        self.bg_service_state.login_autostart = autostart::is_login_autostart_enabled();
+                        self.bg_service_state.error = Some(err);
+                    }
+                }
+                self.request_redraw();
+            }
+            ToolbarAction::InstallHostService => {
+                let data_dir = self.resolve_data_dir();
+                let rdv = Some(self.settings.rendezvous_server.trim().to_string()).filter(|s| !s.is_empty());
+                self.run_service_op_uac(ServiceManageOp::Install {
+                    data_dir,
+                    portable: self.viewer_opts.portable,
+                    rendezvous: rdv,
+                });
+            }
+            ToolbarAction::StartHostService => {
+                self.run_service_op_uac(ServiceManageOp::Start);
+            }
+            ToolbarAction::RestartHostService => {
+                let data_dir = self.resolve_data_dir();
+                let rdv = Some(self.settings.rendezvous_server.trim().to_string()).filter(|s| !s.is_empty());
+                self.run_service_op_uac(ServiceManageOp::Restart {
+                    data_dir,
+                    portable: self.viewer_opts.portable,
+                    rendezvous: rdv,
+                });
+            }
+            ToolbarAction::UninstallHostService => {
+                self.run_service_op_uac(ServiceManageOp::Uninstall);
+            }
+            ToolbarAction::RefreshHostService => {
+                self.refresh_bg_service_state();
+            }
             ToolbarAction::Disconnect => {
                 self.auto_reconnect_armed = false;
                 self.reconnect = None;
@@ -1511,6 +1628,7 @@ impl App {
         let pw_status = self.pw_status.as_deref();
         let audio_devices = &self.audio_devices;
         let virtual_mic_state = &self.virtual_mic_state;
+        let bg_service_state = &self.bg_service_state;
         let reconnect_banner = self.reconnect.as_ref().map(|rc| rc.banner_state(Instant::now()));
         let info = &mut self.session_info;
         info.files_open = files.open;
@@ -1608,7 +1726,7 @@ impl App {
             {
                 actions.push(UiAction::Accept(dec));
             }
-            for a in settings_window_with_host_audio(
+            for a in settings_window_with_bg_service(
                 ui.ctx(),
                 settings_open,
                 settings,
@@ -1618,6 +1736,7 @@ impl App {
                 pw_status,
                 audio_devices,
                 virtual_mic_state,
+                bg_service_state,
             ) {
                 actions.push(UiAction::Toolbar(a));
             }
@@ -1637,6 +1756,7 @@ impl App {
                 UiAction::Connect(ConnectAction::OpenSettings) => {
                     self.settings_open = true;
                     self.refresh_audio_devices_bg();
+                    self.refresh_bg_service_state();
                 }
                 UiAction::Connect(ConnectAction::ToggleHost(enable)) => {
                     if enable {
@@ -1649,10 +1769,12 @@ impl App {
                     }
                 }
                 UiAction::Connect(ConnectAction::RotateOtp) => {
-                    if self.settings.effective_otp_enabled()
-                        && let Some(h) = &self.embedded_host
-                    {
-                        h.rotate_otp();
+                    if self.settings.effective_otp_enabled() {
+                        if let Some(h) = &self.embedded_host {
+                            h.rotate_otp();
+                        } else if self.bg_service_state.service_status == HostServiceUiStatus::Running {
+                            autostart::spawn_rotate_service_otp(self.proxy.clone());
+                        }
                     }
                 }
                 UiAction::Connect(ConnectAction::CopyText(text)) => {
@@ -2183,6 +2305,7 @@ impl App {
                 if let Some(s) = &self.surface {
                     let w = s.window();
                     w.set_minimized(false);
+                    w.set_visible(true);
                     w.focus_window();
                 }
             }
@@ -2253,6 +2376,7 @@ impl App {
                 self.end_session(None);
                 self.stop_embedded_host();
                 self.tray = None;
+                self.instance_guard = None;
                 match updater::spawn_relaunched_executable(&exe_path) {
                     Ok(()) => {
                         tracing::info!("relaunched updated executable; exiting current instance");
@@ -2302,10 +2426,12 @@ impl App {
                 }
             }
             TrayAction::RotateOtp => {
-                if self.settings.effective_otp_enabled()
-                    && let Some(h) = &self.embedded_host
-                {
-                    h.rotate_otp();
+                if self.settings.effective_otp_enabled() {
+                    if let Some(h) = &self.embedded_host {
+                        h.rotate_otp();
+                    } else if self.bg_service_state.service_status == HostServiceUiStatus::Running {
+                        autostart::spawn_rotate_service_otp(self.proxy.clone());
+                    }
                 }
             }
             TrayAction::Quit => {
@@ -2466,6 +2592,9 @@ impl ApplicationHandler<UserEvent> for App {
         let mut attrs = Window::default_attributes()
             .with_title("VeloxDesk")
             .with_inner_size(veloxdesk_render::winit::dpi::LogicalSize::new(1280.0, 760.0));
+        if self.viewer_opts.start_minimized && matches!(launch, Launch::Gui) {
+            attrs = attrs.with_visible(false);
+        }
         if let Launch::TestPattern(o) = &launch {
             attrs = attrs.with_inner_size(veloxdesk_render::winit::dpi::PhysicalSize::new(o.width, o.height));
         }
@@ -2516,6 +2645,10 @@ impl ApplicationHandler<UserEvent> for App {
                     t.fmt_tray_tooltip_id(&format_device_id(&self.connect.device_id))
                 };
                 self.tray = TrayHandle::spawn(tooltip, self.proxy.clone(), self.lang_atomic.clone());
+                if let Some(guard) = &mut self.instance_guard {
+                    guard.start_wakeup_listener(self.proxy.clone());
+                }
+                self.bg_service_state.login_autostart = autostart::is_login_autostart_enabled();
                 #[cfg(feature = "net")]
                 self.start_embedded_host();
                 self.refresh_tailscale();
@@ -2613,6 +2746,66 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.request_redraw();
             }
+            UserEvent::ServiceManage(ev) => {
+                let t = tr(self.settings.language);
+                match ev {
+                    ServiceManageEvent::WaitingForUac => {
+                        self.bg_service_state.busy = Some(t.service_waiting_uac.into());
+                    }
+                    ServiceManageEvent::Refreshed { status, active_otp, active_sessions } => {
+                        self.bg_service_state.service_status = status;
+                        if status == HostServiceUiStatus::Running {
+                            if self.embedded_host.is_some() {
+                                self.stop_embedded_host();
+                            }
+                            self.connect.host_running = true;
+                            self.connect.host_error = None;
+                            self.connect.host_status = t.host_service_active.into();
+                            self.connect.active_sessions = active_sessions;
+                            self.connect.host_otp = if self.settings.effective_otp_enabled() {
+                                active_otp.unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                        }
+                    }
+                    ServiceManageEvent::Completed { op_was_uninstall, status, active_otp, active_sessions } => {
+                        self.bg_service_state.busy = None;
+                        self.bg_service_state.error = None;
+                        self.bg_service_state.service_status = status;
+                        if status == HostServiceUiStatus::Running {
+                            self.connect.host_running = true;
+                            self.connect.host_error = None;
+                            self.connect.host_status = t.host_service_active.into();
+                            self.connect.active_sessions = active_sessions;
+                            self.connect.host_otp = if self.settings.effective_otp_enabled() {
+                                active_otp.unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                        } else if op_was_uninstall || self.is_gui_launch {
+                            #[cfg(feature = "net")]
+                            self.start_embedded_host();
+                        }
+                    }
+                    ServiceManageEvent::Cancelled => {
+                        self.bg_service_state.busy = None;
+                        if self.is_gui_launch && !self.connect.host_running && self.embedded_host.is_none() {
+                            #[cfg(feature = "net")]
+                            self.start_embedded_host();
+                        }
+                    }
+                    ServiceManageEvent::Failed(err) => {
+                        self.bg_service_state.busy = None;
+                        self.bg_service_state.error = Some(err);
+                        if self.is_gui_launch && !self.connect.host_running && self.embedded_host.is_none() {
+                            #[cfg(feature = "net")]
+                            self.start_embedded_host();
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
         }
     }
 
@@ -2700,7 +2893,33 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if should_hide_to_tray_on_close(
+                    cfg!(windows),
+                    self.settings.close_to_tray,
+                    self.tray.is_some(),
+                    self.is_gui_launch,
+                ) {
+                    self.settings_open = false;
+                    self.release_all_keys();
+                    self.release_pointer();
+                    self.exit_fullscreen();
+                    if !matches!(self.state, State::Connect) {
+                        self.auto_reconnect_armed = false;
+                        self.reconnect = None;
+                        self.password_prompt = None;
+                        if let State::Connecting(handle) = &self.state {
+                            handle.send(SessionCommand::CancelAuth);
+                        }
+                        self.end_session(None);
+                    }
+                    if let Some(s) = &self.surface {
+                        s.window().set_visible(false);
+                    }
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let Some(surface) = self.surface.as_mut() {
                     surface.resize(size.width, size.height);
@@ -3285,5 +3504,14 @@ mod tests {
         assert!(!app.pointer_locked, "Android SessionConfig must release pointer lock");
         app.toggle_pointer_lock();
         assert!(!app.pointer_locked, "toggle_pointer_lock must be a no-op on Android hosts");
+    }
+
+    #[test]
+    fn hide_to_tray_policy_respects_platform_setting_tray_and_launch_mode() {
+        assert!(should_hide_to_tray_on_close(true, true, true, true));
+        assert!(!should_hide_to_tray_on_close(false, true, true, true));
+        assert!(!should_hide_to_tray_on_close(true, false, true, true));
+        assert!(!should_hide_to_tray_on_close(true, true, false, true));
+        assert!(!should_hide_to_tray_on_close(true, true, true, false));
     }
 }

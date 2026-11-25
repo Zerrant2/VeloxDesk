@@ -1,6 +1,8 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 //! VeloxDesk client and host application (`veloxdesk`).
 
 mod app;
+mod autostart;
 mod embedded_host;
 mod gamepad;
 mod input;
@@ -115,33 +117,63 @@ struct Cli {
     #[arg(long = "tunnel", value_name = "SPEC")]
     tunnels: Vec<String>,
 
+    /// Start silently in the system tray without showing the main window.
+    #[arg(long)]
+    minimized: bool,
+
+    /// Data directory containing `settings.json` and `identity.key` for the background host service.
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
     /// Query the OS host service status, active desktop kind, and local daemon IPC status.
     #[arg(
         long,
-        conflicts_with_all = ["host", "connect", "test_pattern", "service_install", "service_uninstall", "service_run"]
+        conflicts_with_all = ["host", "connect", "test_pattern", "service_install", "service_uninstall", "service_start", "service_stop", "service_run", "service_child"]
     )]
     service_status: bool,
 
     /// Install VeloxDesk as an OS system service (Windows SCM / Linux systemd).
     #[arg(
         long,
-        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_uninstall", "service_run"]
+        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_uninstall", "service_start", "service_stop", "service_run", "service_child"]
     )]
     service_install: bool,
 
     /// Uninstall the VeloxDesk OS system service.
     #[arg(
         long,
-        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_install", "service_run"]
+        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_install", "service_start", "service_stop", "service_run", "service_child"]
     )]
     service_uninstall: bool,
+
+    /// Start the installed VeloxDesk OS system service.
+    #[arg(
+        long,
+        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_install", "service_uninstall", "service_stop", "service_run", "service_child"]
+    )]
+    service_start: bool,
+
+    /// Stop the running VeloxDesk OS system service.
+    #[arg(
+        long,
+        conflicts_with_all = ["host", "connect", "test_pattern", "service_status", "service_install", "service_uninstall", "service_start", "service_run", "service_child"]
+    )]
+    service_stop: bool,
 
     /// Service entry point invoked by the OS service manager (implies `--host`).
     #[arg(
         long,
-        conflicts_with_all = ["connect", "test_pattern", "service_status", "service_install", "service_uninstall"]
+        conflicts_with_all = ["connect", "test_pattern", "service_status", "service_install", "service_uninstall", "service_start", "service_stop", "service_child"]
     )]
     service_run: bool,
+
+    /// Interactive-session worker spawned by the Windows Session-0 service supervisor.
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["connect", "test_pattern", "service_status", "service_install", "service_uninstall", "service_start", "service_stop", "service_run"]
+    )]
+    service_child: bool,
 
     /// Portable mode: store config, settings, and identity next to the executable (also provided by `HostArgs` when `net` is enabled).
     #[cfg(not(feature = "net"))]
@@ -172,7 +204,39 @@ impl Cli {
     }
 }
 
-fn portable_dir() -> PathBuf {
+fn should_attach_parent_console<I, S>(args_after_exe: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    for arg in args_after_exe {
+        let s = arg.as_ref();
+        if s != "--minimized" && s != "--portable" && s != "--service-child" && s != "--service-run" {
+            return true;
+        }
+    }
+    false
+}
+
+fn maybe_attach_parent_console() {
+    #[cfg(windows)]
+    if should_attach_parent_console(std::env::args_os().skip(1)) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        // SAFETY: only attach parent console when stdout is not already redirected (e.g. piped test/script),
+        // preserving `Command::output()` pipes while letting interactive PowerShell/cmd see `--version`/`--help`.
+        unsafe {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if out.is_null() || out == INVALID_HANDLE_VALUE {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
+pub(crate) fn portable_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
@@ -223,9 +287,30 @@ fn run_service_status() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "net")]
-fn run_service_install(args: &veloxdesk_service::HostArgs, rendezvous: Option<&str>) -> anyhow::Result<()> {
+fn resolve_default_service_data_dir(portable: bool, explicit: Option<&std::path::Path>) -> PathBuf {
+    if let Some(d) = explicit {
+        return d.to_path_buf();
+    }
+    if portable {
+        return portable_dir();
+    }
+    Settings::default_path()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(portable_dir)
+}
+
+#[cfg(feature = "net")]
+fn run_service_install(
+    args: &veloxdesk_service::HostArgs,
+    rendezvous: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
-    let mut extra = Vec::new();
+    let resolved_dir = resolve_default_service_data_dir(args.portable, data_dir);
+    let mut extra = vec![
+        "--data-dir".to_string(),
+        resolved_dir.display().to_string(),
+    ];
     if args.portable {
         extra.push("--portable".into());
     }
@@ -257,9 +342,69 @@ fn run_service_uninstall() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "net")]
+fn run_service_start() -> anyhow::Result<()> {
+    let msg = veloxdesk_service::start_service().map_err(anyhow::Error::from)?;
+    if !msg.is_empty() {
+        println!("{msg}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "net")]
+fn run_service_stop() -> anyhow::Result<()> {
+    let msg = veloxdesk_service::stop_service().map_err(anyhow::Error::from)?;
+    if !msg.is_empty() {
+        println!("{msg}");
+    }
+    Ok(())
+}
+
 #[cfg(not(feature = "net"))]
 fn run_service_unavailable(flag: &str) -> anyhow::Result<()> {
     anyhow::bail!("{flag} requires the `net` feature (rebuild with `--features net`)")
+}
+
+#[cfg(feature = "net")]
+fn load_service_data_dir_host(
+    data_dir: &std::path::Path,
+    portable: bool,
+    rendezvous_cli: Option<&str>,
+    bind_cli: Option<std::net::SocketAddr>,
+) -> anyhow::Result<(veloxdesk_service::HostConfig, veloxdesk_crypto::DeviceIdentity)> {
+    let portable_settings = data_dir.join("veloxdesk-settings.json");
+    let std_settings = data_dir.join("settings.json");
+    let settings_file = if portable || (!std_settings.exists() && portable_settings.exists()) {
+        portable_settings
+    } else {
+        std_settings
+    };
+    let settings = Settings::load(&settings_file).unwrap_or_default();
+    let id_path = data_dir.join("identity.key");
+    let id = viewer::load_identity(Some(&id_path))?;
+    let rdv_override = match rendezvous_cli.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(veloxdesk_ui::parse_rendezvous_addr(s).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
+    let mut cfg = embedded_host::build_service_host_config(&settings, rdv_override, portable);
+    cfg.identity_path = Some(id_path);
+    if let Some(b) = bind_cli {
+        cfg.bind = b;
+    }
+    Ok((cfg, id))
+}
+
+#[cfg(feature = "net")]
+fn run_service_child(
+    args: &veloxdesk_service::HostArgs,
+    rendezvous: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let dir = resolve_default_service_data_dir(args.portable, data_dir);
+    let (cfg, id) = load_service_data_dir_host(&dir, args.portable, rendezvous, args.bind)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(veloxdesk_service::run_host(cfg, id))?;
+    Ok(())
 }
 
 #[cfg(feature = "net")]
@@ -268,15 +413,47 @@ fn run_host_cli(
     rendezvous: Option<String>,
     password: Option<String>,
     service_run: bool,
+    data_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    if let Some(rdv) = rendezvous {
-        args.rendezvous = Some(veloxdesk_ui::parse_rendezvous_addr(&rdv).map_err(anyhow::Error::msg)?);
+    if service_run && cfg!(windows) && veloxdesk_service::current_process_session_id() == Some(0) {
+        let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
+        let resolved_dir = resolve_default_service_data_dir(args.portable, data_dir.as_deref());
+        let mut child_args = vec![
+            "--service-child".to_string(),
+            "--data-dir".to_string(),
+            resolved_dir.display().to_string(),
+        ];
+        if args.portable {
+            child_args.push("--portable".into());
+        }
+        if let Some(bind) = args.bind {
+            child_args.push("--bind".into());
+            child_args.push(bind.to_string());
+        }
+        if let Some(rdv) = &rendezvous {
+            child_args.push("--rendezvous".into());
+            child_args.push(rdv.clone());
+        }
+        veloxdesk_service::daemon::run_service_or_console(move |stop_rx| {
+            veloxdesk_service::supervise_session0_worker(&exe, &child_args, stop_rx)
+        })
+        .map_err(anyhow::Error::from)?;
+        return Ok(());
     }
-    if password.is_some() {
-        args.password = password;
-    }
-    let cfg = args.resolve()?;
-    let id = viewer::load_identity(cfg.identity_path.as_deref())?;
+
+    let (cfg, id) = if service_run && let Some(dir) = data_dir.as_deref() {
+        load_service_data_dir_host(dir, args.portable, rendezvous.as_deref(), args.bind)?
+    } else {
+        if let Some(rdv) = rendezvous {
+            args.rendezvous = Some(veloxdesk_ui::parse_rendezvous_addr(&rdv).map_err(anyhow::Error::msg)?);
+        }
+        if password.is_some() {
+            args.password = password;
+        }
+        let c = args.resolve()?;
+        let ident = viewer::load_identity(c.identity_path.as_deref())?;
+        (c, ident)
+    };
     println!(
         "VeloxDesk host {} listening on {} (device ID: {})",
         env!("VELOXDESK_BUILD_DISPLAY"),
@@ -333,8 +510,9 @@ fn exit_from_result(label: &str, res: anyhow::Result<()>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    init_logging();
+    maybe_attach_parent_console();
     let cli = Cli::parse();
+    init_logging();
 
     if cli.service_status {
         #[cfg(feature = "net")]
@@ -346,7 +524,7 @@ fn main() -> ExitCode {
         #[cfg(feature = "net")]
         return exit_from_result(
             "service-install error",
-            run_service_install(&cli.host_args, cli.rendezvous.as_deref()),
+            run_service_install(&cli.host_args, cli.rendezvous.as_deref(), cli.data_dir.as_deref()),
         );
         #[cfg(not(feature = "net"))]
         return exit_from_result("service-install error", run_service_unavailable("--service-install"));
@@ -357,10 +535,31 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "net"))]
         return exit_from_result("service-uninstall error", run_service_unavailable("--service-uninstall"));
     }
+    if cli.service_start {
+        #[cfg(feature = "net")]
+        return exit_from_result("service-start error", run_service_start());
+        #[cfg(not(feature = "net"))]
+        return exit_from_result("service-start error", run_service_unavailable("--service-start"));
+    }
+    if cli.service_stop {
+        #[cfg(feature = "net")]
+        return exit_from_result("service-stop error", run_service_stop());
+        #[cfg(not(feature = "net"))]
+        return exit_from_result("service-stop error", run_service_unavailable("--service-stop"));
+    }
+    if cli.service_child {
+        #[cfg(feature = "net")]
+        return exit_from_result(
+            "service-child error",
+            run_service_child(&cli.host_args, cli.rendezvous.as_deref(), cli.data_dir.as_deref()),
+        );
+        #[cfg(not(feature = "net"))]
+        return exit_from_result("service-child error", run_service_unavailable("--service-child"));
+    }
 
     if cli.host || cli.service_run {
         #[cfg(feature = "net")]
-        let res = run_host_cli(cli.host_args, cli.rendezvous, cli.password, cli.service_run);
+        let res = run_host_cli(cli.host_args, cli.rendezvous, cli.password, cli.service_run, cli.data_dir);
         #[cfg(not(feature = "net"))]
         let res = run_host_cli();
         return exit_from_result("host error", res);
@@ -409,6 +608,7 @@ fn main() -> ExitCode {
         }
     }
 
+    let portable_mode = cli.is_portable();
     let launch = if cli.test_pattern {
         Launch::TestPattern(TestPatternOpts {
             width: cli.width,
@@ -420,6 +620,16 @@ fn main() -> ExitCode {
         Launch::Connect(addr)
     } else {
         Launch::Gui
+    };
+
+    let instance_guard = if matches!(launch, Launch::Gui) {
+        let p_dir = if portable_mode { Some(portable_dir()) } else { None };
+        match autostart::acquire_single_instance(p_dir.as_deref(), !cli.minimized) {
+            autostart::InstanceCheck::Primary(g) => Some(g),
+            autostart::InstanceCheck::AlreadyRunning => return ExitCode::SUCCESS,
+        }
+    } else {
+        None
     };
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
@@ -435,9 +645,14 @@ fn main() -> ExitCode {
         relay_only: cli.relay_only,
         tunnels: parsed_tunnels,
         settings_path,
+        start_minimized: cli.minimized,
+        portable: portable_mode,
     };
     let proxy = event_loop.create_proxy();
     let mut app = App::new(launch, proxy, settings, cli.present.map(PresentArg::to_ui), viewer_opts);
+    if let Some(guard) = instance_guard {
+        app.set_instance_guard(guard);
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error: {e}");
         return ExitCode::FAILURE;
@@ -576,5 +791,55 @@ mod tests {
 
         assert!(Cli::try_parse_from(["veloxdesk", "--service-status", "--host"]).is_err());
         assert!(Cli::try_parse_from(["veloxdesk", "--service-install", "--service-uninstall"]).is_err());
+    }
+
+    #[test]
+    fn cli_v070_background_service_flags_and_console_attachment_policy() {
+        let min = Cli::try_parse_from(["veloxdesk", "--minimized", "--portable"]).unwrap();
+        assert!(min.minimized && min.is_portable());
+
+        let child = Cli::try_parse_from([
+            "veloxdesk",
+            "--service-child",
+            "--data-dir",
+            r"C:\Users\Foo Bar\AppData\Roaming\veloxdesk",
+        ])
+        .unwrap();
+        assert!(child.service_child);
+        assert_eq!(
+            child.data_dir.as_deref(),
+            Some(std::path::Path::new(r"C:\Users\Foo Bar\AppData\Roaming\veloxdesk"))
+        );
+
+        assert!(!should_attach_parent_console(Vec::<&str>::new()));
+        assert!(!should_attach_parent_console(["--minimized"]));
+        assert!(!should_attach_parent_console(["--minimized", "--portable"]));
+        assert!(!should_attach_parent_console(["--service-child"]));
+        assert!(!should_attach_parent_console(["--service-run"]));
+        assert!(should_attach_parent_console(["--version"]));
+        assert!(should_attach_parent_console(["--help"]));
+        assert!(should_attach_parent_console(["--service-status"]));
+        assert!(should_attach_parent_console(["--minimized", "--help"]));
+
+        #[cfg(feature = "net")]
+        {
+            let tmp = std::env::temp_dir().join(format!("vdk-svc-datadir-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let s = Settings {
+                require_accept: true,
+                password_mode: veloxdesk_ui::PasswordMode::Both,
+                permanent_password_hash: Some(embedded_host::hash_password_phc("secret123").unwrap()),
+                ..Default::default()
+            };
+            s.save(&tmp.join("settings.json")).unwrap();
+
+            let (cfg, id1) = load_service_data_dir_host(&tmp, false, None, None).unwrap();
+            let (_, id2) = load_service_data_dir_host(&tmp, false, None, None).unwrap();
+            assert_eq!(id1.device_id(), id2.device_id());
+            assert!(!cfg.auth.require_accept, "unattended service must force require_accept=false");
+            assert!(cfg.allow_mic, "service host must enable allow_mic=true");
+            assert!(cfg.auth.permanent_password_hash.is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

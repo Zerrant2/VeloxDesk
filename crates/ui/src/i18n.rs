@@ -445,6 +445,28 @@ define_strings!(
     vbcable_waiting_uac,
     vbcable_cancelled,
     vbcable_post_install_hint,
+
+    // v0.7.0 Silent Background Mode, Tray Autostart & 1-Click Windows Service
+    settings_bg_service_heading,
+    tip_bg_service,
+    settings_close_to_tray_cb,
+    tip_close_to_tray,
+    settings_login_autostart_cb,
+    tip_login_autostart,
+    settings_service_status_label,
+    service_badge_not_installed,
+    service_badge_stopped,
+    service_badge_running,
+    service_install_btn,
+    service_start_btn,
+    service_restart_btn,
+    service_uninstall_btn,
+    tip_service_install,
+    tip_service_restart,
+    tip_service_uninstall,
+    service_unattended_hint,
+    service_waiting_uac,
+    host_service_active,
 );
 
 pub const EN: Strings = Strings {
@@ -868,6 +890,28 @@ pub const EN: Strings = Strings {
     vbcable_waiting_uac: "Confirm Windows UAC prompt to install driver…",
     vbcable_cancelled: "Driver installation cancelled.",
     vbcable_post_install_hint: "Select \"CABLE Output\" as your microphone in Discord; if the device has not appeared yet, restart your PC.",
+
+    // v0.7.0 Silent Background Mode, Tray Autostart & 1-Click Windows Service
+    settings_bg_service_heading: "Background & Service Autostart",
+    tip_bg_service: "Keep VeloxDesk running silently in the system tray, launch on Windows login, or install as an unattended Windows Host Service.",
+    settings_close_to_tray_cb: "Run in background (minimize to system tray on close)",
+    tip_close_to_tray: "Closing the main window hides VeloxDesk to the system tray instead of exiting. Choose Quit in the tray menu to exit completely.",
+    settings_login_autostart_cb: "Start minimized in system tray when signing in to Windows",
+    tip_login_autostart: "Register VeloxDesk in Windows user startup (--minimized) so it launches silently in the system tray on login.",
+    settings_service_status_label: "Windows Service",
+    service_badge_not_installed: "Not installed",
+    service_badge_stopped: "Stopped",
+    service_badge_running: "Active (starts with Windows)",
+    service_install_btn: "Install Autostart Service (UAC)",
+    service_start_btn: "Start Service (UAC)",
+    service_restart_btn: "Restart Service",
+    service_uninstall_btn: "Uninstall Service",
+    tip_service_install: "Install and start VeloxDesk as an automatic Windows Service for unattended access (prompts for Administrator UAC).",
+    tip_service_restart: "Restart the Windows Host Service so updated password, permissions, or audio routing take effect immediately.",
+    tip_service_uninstall: "Stop and remove the VeloxDesk Windows Service, returning to normal in-app hosting.",
+    service_unattended_hint: "Tip: set a Permanent Password or add a Trusted Device above so you can connect unattended without an OTP.",
+    service_waiting_uac: "Confirm Windows UAC prompt…",
+    host_service_active: "Windows Host Service active",
 };
 
 pub const RU: Strings = Strings {
@@ -1291,6 +1335,28 @@ pub const RU: Strings = Strings {
     vbcable_waiting_uac: "Подтвердите запрос Windows UAC для установки драйвера…",
     vbcable_cancelled: "Установка драйвера отменена.",
     vbcable_post_install_hint: "Выберите «CABLE Output» как микрофон в Discord; если устройство ещё не появилось — перезагрузите ПК",
+
+    // v0.7.0 Silent Background Mode, Tray Autostart & 1-Click Windows Service
+    settings_bg_service_heading: "Фоновая работа и служба автозапуска",
+    tip_bg_service: "Фоновая работа VeloxDesk в системном трее, автозапуск при входе в Windows и установка системной службы для доступа без присутствия.",
+    settings_close_to_tray_cb: "Работать в фоне (сворачивать в трей при закрытии)",
+    tip_close_to_tray: "При закрытии главного окна VeloxDesk остаётся работать в системном трее. Для полного выхода выберите «Выход» в меню трея.",
+    settings_login_autostart_cb: "Автозапуск в трее при входе в Windows",
+    tip_login_autostart: "Запускать VeloxDesk скрыто в системном трее (--minimized) автоматически при входе пользователя в Windows.",
+    settings_service_status_label: "Служба Windows",
+    service_badge_not_installed: "Не установлена",
+    service_badge_stopped: "Остановлена",
+    service_badge_running: "Активна (автозапуск с Windows)",
+    service_install_btn: "Установить службу автозапуска (UAC)",
+    service_start_btn: "Запустить службу (UAC)",
+    service_restart_btn: "Перезапустить службу",
+    service_uninstall_btn: "Удалить службу",
+    tip_service_install: "Установить и запустить VeloxDesk как службу Windows с автозапуском для доступа без присутствия (появится запрос UAC).",
+    tip_service_restart: "Перезапустить службу Windows, чтобы обновлённые пароль, разрешения и маршрутизация звука вступили в силу.",
+    tip_service_uninstall: "Остановить и удалить службу Windows VeloxDesk, вернув обычный режим хоста внутри приложения.",
+    service_unattended_hint: "Подсказка: задайте постоянный пароль или добавьте доверенное устройство выше для подключения без одноразового пароля.",
+    service_waiting_uac: "Подтвердите запрос Windows UAC…",
+    host_service_active: "Работает фоновая служба Windows",
 };
 
 /// Return the static localization table for `lang`.

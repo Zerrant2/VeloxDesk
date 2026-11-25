@@ -118,7 +118,7 @@ pub fn hash_password_phc(_password: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(feature = "net")]
-pub use net::EmbeddedHostHandle;
+pub use net::{EmbeddedHostHandle, build_service_host_config};
 
 #[cfg(not(feature = "net"))]
 pub struct EmbeddedHostHandle;
@@ -224,6 +224,55 @@ mod net {
             allow_privacy_mode: peer.permissions.privacy_mode,
             allow_chat: peer.permissions.allow_chat,
             allow_power: peer.permissions.allow_power,
+        }
+    }
+
+    /// Build an unattended [`HostConfig`] from persisted GUI [`veloxdesk_ui::Settings`]
+    /// for `--service-child` / `--service-run --data-dir` execution.
+    pub fn build_service_host_config(
+        settings: &veloxdesk_ui::Settings,
+        rendezvous_override: Option<SocketAddr>,
+        portable: bool,
+    ) -> HostConfig {
+        let rendezvous = rendezvous_override.or_else(|| {
+            let s = settings.rendezvous_server.trim();
+            if s.is_empty() {
+                None
+            } else {
+                veloxdesk_ui::parse_rendezvous_addr(s).ok()
+            }
+        });
+        let parsed_perm_hash = settings
+            .permanent_password_hash
+            .as_deref()
+            .and_then(|phc| PasswordHash::from_phc_string(phc).ok());
+        let effective_perm_hash = if settings.password_mode == PasswordMode::OneTime {
+            None
+        } else {
+            parsed_perm_hash
+        };
+        let auto_otp = settings.password_mode != PasswordMode::Permanent || effective_perm_hash.is_none();
+        let trusted_peers: Vec<TrustedPeer> = settings.trusted_peers.iter().filter_map(saved_to_trusted_peer).collect();
+
+        HostConfig {
+            rendezvous,
+            portable,
+            allow_mic: true,
+            mic_output_device: Some(settings.host_mic_output.clone()),
+            echo_cancellation: settings.host_echo_exclusion,
+            mic_noise_suppression: settings.active().noise_suppression,
+            default_permissions: settings.host_default_permissions(),
+            privacy_mode_kind: map_privacy_mode(settings.host_privacy_mode),
+            auth: HostAuthConfig {
+                auto_otp,
+                permanent_password_hash: effective_perm_hash,
+                trusted_peers,
+                require_accept: false,
+                allow_no_auth: false,
+                approval_handler: None,
+                ..HostAuthConfig::open()
+            },
+            ..HostConfig::default()
         }
     }
 

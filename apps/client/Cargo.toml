@@ -64,6 +64,7 @@ ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] 
 windows = { version = "0.62", features = ["Win32_UI_Input_XboxController"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",

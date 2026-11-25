@@ -196,9 +196,12 @@ pub fn start_tailscale_for(lang: Language) -> Result<(), String> {
     {
         if let Some(ipn) = exe.parent().map(|d: &Path| d.join("tailscale-ipn.exe"))
             && ipn.is_file()
-            && Command::new(&ipn).spawn().is_ok()
         {
-            return Ok(());
+            let mut ipn_cmd = Command::new(&ipn);
+            apply_no_window(&mut ipn_cmd);
+            if ipn_cmd.spawn().is_ok() {
+                return Ok(());
+            }
         }
     }
     #[cfg(not(windows))]

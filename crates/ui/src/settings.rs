@@ -395,6 +395,24 @@ pub enum VirtualMicInstallUiState {
     Error(String),
 }
 
+/// Installation and runtime status of the OS Host Service shown in Settings (v0.7.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostServiceUiStatus {
+    #[default]
+    NotInstalled,
+    Stopped,
+    Running,
+}
+
+/// Runtime state for the Background & Service Autostart card in Settings (v0.7.0).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundServiceUiState {
+    pub login_autostart: bool,
+    pub service_status: HostServiceUiStatus,
+    pub busy: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Persisted trusted viewer identity remembered from an interactive Accept dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -574,6 +592,9 @@ pub struct Settings {
     /// `"speakers"` (default speakers), or a specific WASAPI endpoint ID (v0.6.2).
     #[serde(default = "default_host_mic_output")]
     pub host_mic_output: String,
+    /// Hide the main window to the system tray on close instead of exiting (v0.7.0).
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -602,6 +623,7 @@ impl Default for Settings {
             host_echo_exclusion: true,
             host_privacy_mode: HostPrivacyMode::CurtainOverlay,
             host_mic_output: default_host_mic_output(),
+            close_to_tray: true,
         }
     }
 }
@@ -702,6 +724,7 @@ struct RawSettings {
     host_echo_exclusion: Option<bool>,
     host_privacy_mode: Option<HostPrivacyMode>,
     host_mic_output: Option<String>,
+    close_to_tray: Option<bool>,
     /// Captures pre-R4 flat stream fields and v0.5.0 top-level `echo_cancellation`.
     #[serde(flatten)]
     legacy: RawStreamSettings,
@@ -775,6 +798,7 @@ impl<'de> Deserialize<'de> for Settings {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(default_host_mic_output),
+            close_to_tray: raw.close_to_tray.unwrap_or(true),
         })
     }
 }
@@ -1324,5 +1348,19 @@ mod tests {
         custom.host_mic_output = "speakers".into();
         let json2 = serde_json::to_string_pretty(&custom).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&json2).unwrap(), custom);
+    }
+
+    #[test]
+    fn v070_close_to_tray_default_compat_and_roundtrip() {
+        let def = Settings::default();
+        assert!(def.close_to_tray);
+
+        let legacy: Settings = serde_json::from_str(r#"{"mode":"Desktop"}"#).unwrap();
+        assert!(legacy.close_to_tray);
+
+        let disabled = Settings { close_to_tray: false, ..Default::default() };
+        let json = serde_json::to_string_pretty(&disabled).unwrap();
+        let roundtrip: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!roundtrip.close_to_tray);
     }
 }
