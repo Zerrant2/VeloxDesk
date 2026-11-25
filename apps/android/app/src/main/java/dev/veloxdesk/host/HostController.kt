@@ -2,11 +2,13 @@ package dev.veloxdesk.host
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.util.DisplayMetrics
 import android.util.Log
-import android.view.WindowManager
+import android.view.Display
+import android.view.Surface
 import androidx.core.content.ContextCompat
 import dev.veloxdesk.bridge.BridgeConstants
 import dev.veloxdesk.bridge.ChatState
@@ -675,17 +677,43 @@ object HostController {
     }
 
     private fun currentDisplayMetrics(context: Context): Triple<Int, Int, Int> {
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            ?: return Triple(1080, 1920, 320)
-        val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(120)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = wm.currentWindowMetrics.bounds
-            Triple(b.width().coerceAtLeast(256), b.height().coerceAtLeast(256), dpi)
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay?.getRealMetrics(dm)
-            Triple(dm.widthPixels.coerceAtLeast(256), dm.heightPixels.coerceAtLeast(256), dm.densityDpi.coerceAtLeast(120))
+        val fallbackDpi = try {
+            context.resources.displayMetrics.densityDpi.coerceAtLeast(120)
+        } catch (_: Throwable) {
+            320
+        }
+        try {
+            val dmService = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    val dpi = if (dm.densityDpi > 0) dm.densityDpi.coerceAtLeast(120) else fallbackDpi
+                    return Triple(dm.widthPixels.coerceAtLeast(256), dm.heightPixels.coerceAtLeast(256), dpi)
+                }
+                val mode = display.mode
+                if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                    val rot = display.rotation
+                    val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+                    val w = if (swapped) mode.physicalHeight else mode.physicalWidth
+                    val h = if (swapped) mode.physicalWidth else mode.physicalHeight
+                    return Triple(w.coerceAtLeast(256), h.coerceAtLeast(256), fallbackDpi)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "DisplayManager metrics lookup failed: ${t.message}")
+        }
+        return try {
+            val resDm = context.resources.displayMetrics
+            if (resDm.widthPixels > 0 && resDm.heightPixels > 0) {
+                Triple(resDm.widthPixels.coerceAtLeast(256), resDm.heightPixels.coerceAtLeast(256), fallbackDpi)
+            } else {
+                Triple(1080, 1920, fallbackDpi)
+            }
+        } catch (_: Throwable) {
+            Triple(1080, 1920, fallbackDpi)
         }
     }
 }

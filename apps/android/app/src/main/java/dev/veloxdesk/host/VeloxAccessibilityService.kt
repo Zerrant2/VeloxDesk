@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,7 +14,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
-import android.view.WindowManager
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
@@ -27,6 +28,18 @@ import android.view.accessibility.AccessibilityNodeInfo
 class VeloxAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mapper = HostInputMapper()
+    private val gestureQueue = GestureDispatchQueue(
+        executeImmediate = ::executeImmediateAction,
+        scheduleWatchdog = { delayMs, action ->
+            val runnable = Runnable { action() }
+            mainHandler.postDelayed(runnable, delayMs)
+            runnable
+        },
+        cancelWatchdog = { token ->
+            (token as? Runnable)?.let { mainHandler.removeCallbacks(it) }
+        },
+        dispatchGestureAction = ::dispatchGestureAction,
+    )
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -42,14 +55,24 @@ class VeloxAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        mapper.reset()
+        try {
+            mapper.reset()
+            gestureQueue.reset()
+        } catch (t: Throwable) {
+            Log.e(TAG, "onInterrupt reset error", t)
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) {
             instance = null
         }
-        mapper.reset()
+        try {
+            mapper.reset()
+            gestureQueue.reset()
+        } catch (t: Throwable) {
+            Log.e(TAG, "onUnbind reset error", t)
+        }
         HostController.onAccessibilityStateChanged(false)
         Log.i(TAG, "VeloxAccessibilityService disconnected")
         return super.onUnbind(intent)
@@ -59,7 +82,12 @@ class VeloxAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
-        mapper.reset()
+        try {
+            mapper.reset()
+            gestureQueue.reset()
+        } catch (t: Throwable) {
+            Log.e(TAG, "onDestroy reset error", t)
+        }
         HostController.onAccessibilityStateChanged(false)
         super.onDestroy()
     }
@@ -77,64 +105,107 @@ class VeloxAccessibilityService : AccessibilityService() {
         srcWidth: Int,
         srcHeight: Int,
     ) {
-        val (screenW, screenH) = currentPhysicalScreenSize()
-        val nowMs = SystemClock.uptimeMillis()
-        val actions = mapper.onEvent(
-            kind = kind,
-            x = x,
-            y = y,
-            code = code,
-            down = down,
-            modifiers = modifiers,
-            dx = dx,
-            dy = dy,
-            text = text,
-            srcWidth = srcWidth,
-            srcHeight = srcHeight,
-            screenWidth = screenW,
-            screenHeight = screenH,
-            nowMs = nowMs,
-        )
-        for (action in actions) {
-            executeAction(action)
+        try {
+            val (screenW, screenH) = currentPhysicalScreenSize()
+            val nowMs = SystemClock.uptimeMillis()
+            val actions = mapper.onEvent(
+                kind = kind,
+                x = x,
+                y = y,
+                code = code,
+                down = down,
+                modifiers = modifiers,
+                dx = dx,
+                dy = dy,
+                text = text,
+                srcWidth = srcWidth,
+                srcHeight = srcHeight,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                nowMs = nowMs,
+            )
+            for (action in actions) {
+                gestureQueue.submit(action, screenW, screenH)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Remote input error", t)
         }
     }
 
-    private fun executeAction(action: HostAccessibilityAction) {
-        try {
-            when (action) {
+    private fun dispatchGestureAction(
+        action: HostAccessibilityAction,
+        onFinished: () -> Unit,
+    ): Boolean {
+        return try {
+            val gesture = when (action) {
                 is HostAccessibilityAction.Tap -> {
-                    val path = Path().apply { moveTo(action.x, action.y) }
-                    val stroke = GestureDescription.StrokeDescription(path, 0L, action.durationMs)
-                    val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                    dispatchGesture(gesture, null, null)
+                    val tx = action.x.coerceAtLeast(0f)
+                    val ty = action.y.coerceAtLeast(0f)
+                    val path = Path().apply {
+                        moveTo(tx, ty)
+                        lineTo(tx, ty)
+                    }
+                    val stroke = GestureDescription.StrokeDescription(
+                        path,
+                        0L,
+                        action.durationMs.coerceAtLeast(1L),
+                    )
+                    GestureDescription.Builder().addStroke(stroke).build()
                 }
 
                 is HostAccessibilityAction.Drag -> {
-                    if (action.points.size < 2) return
+                    if (action.points.size < 2) return false
                     val path = Path().apply {
                         val first = action.points.first()
-                        moveTo(first.x, first.y)
+                        moveTo(first.x.coerceAtLeast(0f), first.y.coerceAtLeast(0f))
                         for (i in 1 until action.points.size) {
                             val pt = action.points[i]
-                            lineTo(pt.x, pt.y)
+                            lineTo(pt.x.coerceAtLeast(0f), pt.y.coerceAtLeast(0f))
                         }
                     }
-                    val stroke = GestureDescription.StrokeDescription(path, 0L, action.durationMs)
-                    val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                    dispatchGesture(gesture, null, null)
+                    val stroke = GestureDescription.StrokeDescription(
+                        path,
+                        0L,
+                        action.durationMs.coerceAtLeast(1L),
+                    )
+                    GestureDescription.Builder().addStroke(stroke).build()
                 }
 
                 is HostAccessibilityAction.Scroll -> {
                     val path = Path().apply {
-                        moveTo(action.startX, action.startY)
-                        lineTo(action.endX, action.endY)
+                        moveTo(action.startX.coerceAtLeast(0f), action.startY.coerceAtLeast(0f))
+                        lineTo(action.endX.coerceAtLeast(0f), action.endY.coerceAtLeast(0f))
                     }
-                    val stroke = GestureDescription.StrokeDescription(path, 0L, action.durationMs)
-                    val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                    dispatchGesture(gesture, null, null)
+                    val stroke = GestureDescription.StrokeDescription(
+                        path,
+                        0L,
+                        action.durationMs.coerceAtLeast(1L),
+                    )
+                    GestureDescription.Builder().addStroke(stroke).build()
                 }
 
+                else -> return false
+            }
+
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onFinished()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onFinished()
+                }
+            }
+            dispatchGesture(gesture, callback, mainHandler)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed dispatching gesture $action: ${t.message}")
+            false
+        }
+    }
+
+    private fun executeImmediateAction(action: HostAccessibilityAction) {
+        try {
+            when (action) {
                 is HostAccessibilityAction.Global -> {
                     val globalCode = when (action.action) {
                         HostGlobalAction.BACK -> GLOBAL_ACTION_BACK
@@ -149,6 +220,7 @@ class VeloxAccessibilityService : AccessibilityService() {
                 -> applyEditableNodeText(action)
 
                 HostAccessibilityAction.Enter -> applyEditableNodeEnter()
+                else -> {}
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed executing accessibility action $action: ${t.message}")
@@ -203,16 +275,36 @@ class VeloxAccessibilityService : AccessibilityService() {
     }
 
     private fun currentPhysicalScreenSize(): Pair<Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            ?: return Pair(1080, 1920)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
-            Pair(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1))
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay?.getRealMetrics(dm)
-            Pair(dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+        try {
+            val dmService = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
+            if (display != null) {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    return Pair(dm.widthPixels, dm.heightPixels)
+                }
+                val mode = display.mode
+                if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                    val rot = display.rotation
+                    val swapped = rot == android.view.Surface.ROTATION_90 ||
+                        rot == android.view.Surface.ROTATION_270
+                    val w = if (swapped) mode.physicalHeight else mode.physicalWidth
+                    val h = if (swapped) mode.physicalWidth else mode.physicalHeight
+                    return Pair(w.coerceAtLeast(1), h.coerceAtLeast(1))
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "DisplayManager metrics lookup failed: ${t.message}")
+        }
+        return try {
+            val resDm = resources.displayMetrics
+            val w = resDm.widthPixels
+            val h = resDm.heightPixels
+            if (w > 0 && h > 0) Pair(w, h) else Pair(1080, 1920)
+        } catch (_: Throwable) {
+            Pair(1080, 1920)
         }
     }
 
@@ -284,7 +376,14 @@ class VeloxAccessibilityService : AccessibilityService() {
 
         fun resetState() {
             val svc = instance ?: return
-            svc.mainHandler.post { svc.mapper.reset() }
+            svc.mainHandler.post {
+                try {
+                    svc.mapper.reset()
+                    svc.gestureQueue.reset()
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Remote input reset error", t)
+                }
+            }
         }
 
         fun dispatchRemoteInput(

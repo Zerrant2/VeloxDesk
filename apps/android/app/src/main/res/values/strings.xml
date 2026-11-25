@@ -75,6 +75,7 @@
     <string name="host_stop_sharing">Stop Sharing</string>
     <string name="host_control_enabled">Remote control enabled</string>
     <string name="host_control_disabled">Remote control off (view-only works now)</string>
+    <string name="host_allow_input_off_hint">\"Allow Remote Input\" is turned off in Settings — viewers connect in view-only mode until re-enabled and sharing is restarted.</string>
     <string name="host_enable_control">Enable Control</string>
     <string name="host_control_unbound_title">Accessibility service paused by Android</string>
     <string name="host_control_unbound_desc">Remote control is selected in Settings, but Android paused the service (e.g. after an APK update). Open Accessibility Settings and turn VeloxDesk OFF and ON again. On Android 13+, allow \"Restricted settings\" in App Info if greyed out.</string>

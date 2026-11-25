@@ -260,6 +260,7 @@ fun ConnectScreen(
                 onStopSharing = onStopSharing,
                 onDismissHostError = onDismissHostError,
                 onEnableAccessibility = onEnableAccessibility,
+                onOpenSettings = onOpenSettings,
                 onOpenHostChat = onOpenHostChat,
             )
 
@@ -510,6 +511,7 @@ private fun ShareThisDeviceCard(
     onStopSharing: () -> Unit,
     onDismissHostError: () -> Unit,
     onEnableAccessibility: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenHostChat: () -> Unit,
 ) {
     val colors = VeloxTheme.colors
@@ -1004,6 +1006,46 @@ private fun ShareThisDeviceCard(
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            if (hostState.isRunning && !settings.hostAllowInput) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = colors.warningContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.warning,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = str(R.string.host_allow_input_off_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenSettings,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = str(R.string.btn_settings),
+                                color = colors.primary,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     }
                 }
