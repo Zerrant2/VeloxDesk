@@ -33,8 +33,8 @@ android {
         applicationId = "dev.veloxdesk.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 603
-        versionName = "0.6.3"
+        versionCode = 700
+        versionName = "0.7.0"
 
         buildConfigField("String", "GIT_SHA", "\"$gitSha\"")
         vectorDrawables {

@@ -18,8 +18,8 @@ RustDesk-class desktop administration + Parsec-class low-latency gaming mode —
 ## Highlights
 
 ### Unified Host + Viewer App (`veloxdesk`)
-- **All-in-one GUI**: Ready to accept incoming connections ("This Desk") and connect to remote machines from one lightweight `wgpu` + `egui` window.
-- **System Tray & Service Mode**: Minimizes cleanly to the Windows system tray, supports `--portable` mode, local IPC, and native Windows SCM / Linux systemd service installation (`--service-install`).
+- **All-in-one GUI**: Ready to accept incoming connections ("This Desk") and connect to remote machines from one lightweight `wgpu` + `egui` window with zero console window flashes (`windows_subsystem = "windows"`).
+- **Silent Background, Tray Autostart & 1-Click Windows Service**: Close-to-tray background mode (`settings.close_to_tray`), silent Windows login tray autostart (`--minimized`), single-instance tray wakeup, `--portable` mode, and 1-click UAC Windows Host Service install/restart/uninstall right from Settings (with Session-0 → `winsta0\default` interactive worker supervision and seamless GUI ↔ Service `:21118` port coexistence).
 - **Multilingual UI**: Full **English** and **Russian** interface (including HUD, settings, modals, hover tooltips, and system tray), persisted across restarts.
 - **Built-in Auto-Updater**: Checks [GitHub Releases](https://github.com/Zerrant2/VeloxDesk/releases) over HTTPS (`rustls`), verifies PE headers & GitHub SHA-256 digests, atomically replaces the running executable with rollback on failure, and relaunches cleanly.
 
@@ -35,7 +35,7 @@ RustDesk-class desktop administration + Parsec-class low-latency gaming mode —
   - Direct **LAN / IP** connections (`UDP 21118`).
   - **Native Tailscale Integration**: Auto-detects installed `tailscale` CLI, copies your Tailscale IP in one click, and lists online Tailscale peers for 1-click connect.
   - **Connect by 9-Digit Device ID**: Self-hosted `veloxdesk-server` with UDP NAT hole punching (`UDP 21116`) and zero-knowledge UDP relay fallback (`UDP 21117`).
-- **Android Companion (Viewer & Host)**: Native Jetpack Compose Android app (`apps/android`, v0.6.2) backed by the Rust JNI bridge (`crates/android-bridge`) with bidirectional PC ↔ Android session chat, differentiated Desktop/Gaming profiles, AEC & microphone noise suppression settings, configurable Android Host permissions, relative & absolute remote control with live Accessibility service binding diagnostics, and screen streaming.
+- **Android Companion (Viewer & Host)**: Native Jetpack Compose Android app (`apps/android`, v0.7.0) backed by the Rust JNI bridge (`crates/android-bridge`) with bidirectional PC ↔ Android session chat, differentiated Desktop/Gaming profiles, AEC & microphone noise suppression settings, configurable Android Host permissions, Android 14/15 relative & absolute remote control with live Accessibility service binding diagnostics, and screen streaming.
 - **Resilient Media Transport**: QUIC (`quinn`) with unreliable media datagrams + Reed-Solomon FEC + adaptive bitrate (ABR), plus reliable streams for control, input, files, tunnels, and terminal.
 - **Admin Tools & Live Host Settings**:
   - **Full Settings Control (PC + Android)**: Live-synced **Host Access & Security** toggles for granular default permissions (`Input`, `Clipboard`, `File Transfer`, `Audio & Mic`, `Chat`, `Terminal & Tunnels`, `Remote Power / Reboot`), Host Loopback Echo Exclusion, Windows Privacy strategy (`Curtain Overlay` vs `VDD + Monitor Off`), and Auto-Reconnect toggle.
@@ -81,8 +81,9 @@ Open UDP ports **`21116`** (rendezvous / NAT punch) and **`21117`** (zero-knowle
 ### 4. CLI & Unattended Service Usage
 
 ```sh
-# Launch unified GUI (Host + Viewer)
+# Launch unified GUI (Host + Viewer), or start silently in the system tray
 veloxdesk
+veloxdesk --minimized
 
 # Portable mode (stores settings & identity.key next to veloxdesk.exe)
 veloxdesk --portable
@@ -93,8 +94,10 @@ veloxdesk --connect 100.64.0.10:21118 --gaming --hud --tunnel 8080:127.0.0.1:80
 # Run headless host daemon
 veloxdesk --host --config veloxdesk.toml
 
-# Install / inspect / uninstall OS service (Windows SCM / Linux systemd)
+# Install / start / stop / inspect / uninstall OS service (Windows SCM / Linux systemd)
 veloxdesk --service-install
+veloxdesk --service-start
+veloxdesk --service-stop
 veloxdesk --service-status
 veloxdesk --service-uninstall
 ```
