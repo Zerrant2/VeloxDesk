@@ -5,6 +5,7 @@
 //! | OS      | backend                                                    | `caps().backend` |
 //! |---------|------------------------------------------------------------|------------------|
 //! | Windows | DXGI Desktop Duplication (D3D11)                           | `"dxgi-dd"`      |
+//! | Windows | Win32 GDI BitBlt fallback (`Winlogon` / UAC / basic GPU)   | `"gdi-bitblt"`   |
 //! | Linux   | X11 MIT-SHM (always built)                                 | `"x11-shm"`      |
 //! | Linux   | xdg-desktop-portal + PipeWire (`pipewire` feature, Wayland) | `"pipewire"`    |
 //! | other   | — (`CoreError::Unsupported`)                               |                  |
@@ -50,7 +51,32 @@ pub mod util;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
+mod gdi;
+#[cfg(windows)]
+mod win_desktop;
+#[cfg(windows)]
 pub use dxgi::{D3D11TextureHolder, DxgiCapture};
+#[cfg(windows)]
+pub use gdi::GdiCapture;
+#[cfg(windows)]
+pub use win_desktop::{
+    active_input_desktop_name, current_thread_desktop_name, sync_thread_to_input_desktop, WinAutoCapture,
+};
+
+#[cfg(not(windows))]
+pub fn active_input_desktop_name() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn current_thread_desktop_name() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn sync_thread_to_input_desktop() -> Result<Option<String>> {
+    Ok(None)
+}
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -81,7 +107,7 @@ pub fn is_cursor_only(dirty_rects: &[Rect]) -> bool {
 pub fn create_capture(prefer_gpu: bool) -> Result<Box<dyn FrameCapture>> {
     #[cfg(windows)]
     {
-        Ok(Box::new(dxgi::DxgiCapture::new(prefer_gpu)?))
+        Ok(Box::new(win_desktop::WinAutoCapture::new(prefer_gpu)?))
     }
     #[cfg(target_os = "linux")]
     {
@@ -113,7 +139,10 @@ pub fn create_capture(prefer_gpu: bool) -> Result<Box<dyn FrameCapture>> {
 pub fn list_displays() -> Result<Vec<Display>> {
     #[cfg(windows)]
     {
-        dxgi::list_displays()
+        match dxgi::list_displays() {
+            Ok(displays) if !displays.is_empty() => Ok(displays),
+            _ => gdi::list_displays(),
+        }
     }
     #[cfg(target_os = "linux")]
     {

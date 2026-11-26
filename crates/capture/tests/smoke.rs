@@ -31,8 +31,8 @@ fn grab(prefer_gpu: bool) {
         Err(e) if skippable(&e) => return println!("skip: create_capture: {e}"),
         Err(e) => panic!("create_capture: {e}"),
     };
-    let caps = cap.caps();
-    println!("caps: {caps:?}");
+    let mut caps = cap.caps();
+    println!("initial caps: {caps:?}");
     let cfg = CaptureConfig {
         display: DisplayId(primary.id.0.clone()),
         max_fps: 120,
@@ -47,6 +47,8 @@ fn grab(prefer_gpu: bool) {
         }
         panic!("start: {e}");
     }
+    caps = cap.caps();
+    println!("active caps: {caps:?}");
 
     // Static screens deliver nothing after the first frame; the first frame after start is
     // always delivered by DXGI DD, so expect >= 1 frame within a couple of seconds.
@@ -101,6 +103,7 @@ fn grab(prefer_gpu: bool) {
                     }
                     panic!("restart: {e}");
                 }
+                caps = cap.caps();
             }
             Err(e) if skippable(&e) => return println!("skip: next_frame: {e}"),
             Err(e) => panic!("next_frame: {e}"),
