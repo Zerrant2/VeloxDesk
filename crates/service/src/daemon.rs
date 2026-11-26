@@ -383,14 +383,19 @@ mod win_scm {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
         ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, GetLastError, HANDLE,
-        NO_ERROR, WAIT_OBJECT_0,
+        INVALID_HANDLE_VALUE, LUID, NO_ERROR, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+        AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary,
+        TokenSessionId, TokenUIAccess,
     };
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
     use windows_sys::Win32::System::Services::{
@@ -402,7 +407,8 @@ mod win_scm {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
-        OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+        TerminateProcess, WaitForSingleObject,
     };
 
     use super::{SERVICE_NAME, ServiceStatus, quote_windows_arg, windows_service_command_line};
@@ -804,14 +810,79 @@ mod win_scm {
         if ok != 0 { Some(session_id) } else { None }
     }
 
-    struct HandleGuard(HANDLE);
+    pub(super) struct HandleGuard(HANDLE);
 
     impl Drop for HandleGuard {
         fn drop(&mut self) {
-            if !self.0.is_null() {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 // SAFETY: `self.0` is an owned Win32 kernel handle.
                 unsafe {
                     let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_winlogon_token_in_session(session_id: u32, access: u32) -> Option<HandleGuard> {
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        // SAFETY: Snapshot enumeration and process/token handles are closed via HandleGuard.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let _snap_guard = HandleGuard(snap);
+
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &raw mut pe) == 0 {
+                return None;
+            }
+            loop {
+                let mut pid_session = 0u32;
+                if ProcessIdToSessionId(pe.th32ProcessID, &raw mut pid_session) != 0 && pid_session == session_id {
+                    let exe_len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&pe.szExeFile[..exe_len]);
+                    if exe_name.eq_ignore_ascii_case("winlogon.exe") {
+                        let mut proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID);
+                        if proc_h.is_null() {
+                            proc_h = OpenProcess(MAXIMUM_ALLOWED, 0, pe.th32ProcessID);
+                        }
+                        if !proc_h.is_null() {
+                            let _proc_guard = HandleGuard(proc_h);
+                            let mut tok: HANDLE = ptr::null_mut();
+                            if OpenProcessToken(proc_h, access, &raw mut tok) != 0 && !tok.is_null() {
+                                return Some(HandleGuard(tok));
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &raw mut pe) == 0 {
+                    break;
+                }
+            }
+            None
+        }
+    }
+
+    fn enable_token_privileges(token: HANDLE) {
+        const PRIVS: &[&str] = &[
+            "SeTcbPrivilege",
+            "SeAssignPrimaryTokenPrivilege",
+            "SeIncreaseQuotaPrivilege",
+            "SeDebugPrivilege",
+        ];
+        for name in PRIVS {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: Best-effort privilege lookup + token adjustment on valid `token`.
+            unsafe {
+                let mut luid = LUID { LowPart: 0, HighPart: 0 };
+                if LookupPrivilegeValueW(ptr::null(), wide.as_ptr(), &raw mut luid) != 0 {
+                    let tp = TOKEN_PRIVILEGES {
+                        PrivilegeCount: 1,
+                        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+                    };
+                    let _ = AdjustTokenPrivileges(token, 0, &raw const tp, 0, ptr::null_mut(), ptr::null_mut());
                 }
             }
         }
@@ -839,22 +910,31 @@ mod win_scm {
     }
 
     fn spawn_worker_in_session(exe_path: &Path, child_args: &[String], active_session_id: u32) -> Result<HandleGuard> {
-        const TOKEN_ACCESS: u32 =
-            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+        const TOKEN_ACCESS: u32 = TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_QUERY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID
+            | TOKEN_ADJUST_PRIVILEGES;
 
-        // SAFETY: Duplicates current LocalSystem token into a primary token stamped with `active_session_id`
-        // and spawns `exe_path` on `winsta0\default` with RAII handle cleanup on all paths.
+        // SAFETY: Duplicates winlogon.exe (or current LocalSystem) token into a primary token with
+        // `TokenSessionId` + `TokenUIAccess` and spawns `exe_path` with RAII handle cleanup on all paths.
         unsafe {
-            let mut proc_tok: HANDLE = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS, &raw mut proc_tok) == 0 {
-                let err = GetLastError();
-                return Err(CoreError::platform(format!("OpenProcessToken failed (Win32 error {err})")));
-            }
-            let _proc_tok_guard = HandleGuard(proc_tok);
+            let src_tok_guard = match open_winlogon_token_in_session(active_session_id, TOKEN_ACCESS) {
+                Some(tok) => tok,
+                None => {
+                    let mut proc_tok: HANDLE = ptr::null_mut();
+                    if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS, &raw mut proc_tok) == 0 {
+                        let err = GetLastError();
+                        return Err(CoreError::platform(format!("OpenProcessToken failed (Win32 error {err})")));
+                    }
+                    HandleGuard(proc_tok)
+                }
+            };
 
             let mut primary_tok: HANDLE = ptr::null_mut();
             if DuplicateTokenEx(
-                proc_tok,
+                src_tok_guard.0,
                 TOKEN_ACCESS,
                 ptr::null(),
                 SecurityImpersonation,
@@ -878,33 +958,44 @@ mod win_scm {
                 return Err(CoreError::platform(format!("SetTokenInformation(TokenSessionId) failed (Win32 error {err})")));
             }
 
-            let exe_wide: Vec<u16> = exe_path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            let mut cmd_wide = build_worker_command_line(exe_path, child_args);
-            let mut desktop_wide: Vec<u16> = "winsta0\\default".encode_utf16().chain(std::iter::once(0)).collect();
-            let mut si: STARTUPINFOW = std::mem::zeroed();
-            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-            si.lpDesktop = desktop_wide.as_mut_ptr();
-            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-
-            let created = CreateProcessAsUserW(
+            let ui_access: u32 = 1;
+            let _ = SetTokenInformation(
                 primary_tok,
-                exe_wide.as_ptr(),
-                cmd_wide.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                ptr::null(),
-                ptr::null(),
-                &raw const si,
-                &raw mut pi,
+                TokenUIAccess,
+                (&raw const ui_access).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
             );
-            if created == 0 {
-                let err = GetLastError();
-                return Err(CoreError::platform(format!("CreateProcessAsUserW failed (Win32 error {err})")));
+            enable_token_privileges(primary_tok);
+
+            let exe_wide: Vec<u16> = exe_path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            for desktop in ["winsta0\\default", "winsta0\\winlogon"] {
+                let mut cmd_wide = build_worker_command_line(exe_path, child_args);
+                let mut desktop_wide: Vec<u16> = desktop.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut si: STARTUPINFOW = std::mem::zeroed();
+                si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                si.lpDesktop = desktop_wide.as_mut_ptr();
+                let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+                let created = CreateProcessAsUserW(
+                    primary_tok,
+                    exe_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    ptr::null(),
+                    ptr::null(),
+                    &raw const si,
+                    &raw mut pi,
+                );
+                if created != 0 {
+                    let _thread_guard = HandleGuard(pi.hThread);
+                    return Ok(HandleGuard(pi.hProcess));
+                }
             }
-            let _thread_guard = HandleGuard(pi.hThread);
-            Ok(HandleGuard(pi.hProcess))
+            let err = GetLastError();
+            Err(CoreError::platform(format!("CreateProcessAsUserW failed (Win32 error {err})")))
         }
     }
 
@@ -1056,5 +1147,16 @@ mod tests {
         })
         .expect("console fallback should succeed");
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winlogon_token_probe_cleans_up_snapshot_handles() {
+        // Non-existent session must walk the full ToolHelp process list and return None cleanly.
+        assert!(win_scm::open_winlogon_token_in_session(0xFFFF_FFFE, 0x0008).is_none());
+        // Current session probe may return Some(token) when elevated or None when unprivileged, never panicking.
+        if let Some(sid) = current_process_session_id() {
+            let _ = win_scm::open_winlogon_token_in_session(sid, 0x0008);
+        }
     }
 }

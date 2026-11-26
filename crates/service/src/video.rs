@@ -183,6 +183,21 @@ fn pick_display(displays: &[Display], want: Option<u32>) -> Option<&Display> {
         .or_else(|| displays.first())
 }
 
+enum EpochOutcome {
+    RetryEpoch,
+    Exit,
+}
+
+struct EpochState {
+    interval: Duration,
+    want: Option<u32>,
+    backoff: Duration,
+    last_cursor: Option<(i32, i32, bool)>,
+    last_shape_id: u64,
+    ever_opened: bool,
+    startup_attempts: u32,
+}
+
 impl CaptureLoop {
     /// Create + start a capture for `want`; announces the display list.
     fn open(&self, want: Option<u32>) -> veloxdesk_core_traits::Result<(Box<dyn FrameCapture>, CaptureConfig)> {
@@ -205,29 +220,74 @@ impl CaptureLoop {
     }
 
     fn run(mut self) {
-        let mut interval = Duration::from_micros(1_000_000 / self.params.max_fps.max(1) as u64);
-        let mut want = self.params.display;
-        let (mut cap, mut cfg) = match self.open(want) {
-            Ok(v) => v,
-            Err(e) => {
+        let mut state = EpochState {
+            interval: Duration::from_micros(1_000_000 / self.params.max_fps.max(1) as u64),
+            want: self.params.display,
+            backoff: Duration::from_millis(50),
+            last_cursor: None,
+            last_shape_id: 0,
+            ever_opened: false,
+            startup_attempts: 0,
+        };
+        while !self.slot.is_closed() {
+            let spawned = std::thread::scope(|s| {
+                std::thread::Builder::new()
+                    .name("vdk-cap-epoch".into())
+                    .spawn_scoped(s, || self.run_epoch(&mut state))
+                    .map(|h| h.join().unwrap_or(EpochOutcome::Exit))
+            });
+            match spawned {
+                Ok(EpochOutcome::RetryEpoch) => {}
+                Ok(EpochOutcome::Exit) => break,
+                Err(e) => {
+                    tracing::error!("failed to spawn vdk-cap-epoch thread: {e}");
+                    let _ = self.events.send(VideoEvent::Fatal(format!("capture thread: {e}")));
+                    self.slot.close();
+                    break;
+                }
+            }
+        }
+        tracing::debug!("capture thread exit");
+    }
+    fn run_epoch(&mut self, state: &mut EpochState) -> EpochOutcome {
+        #[cfg(windows)]
+        let _ = veloxdesk_capture::sync_thread_to_input_desktop();
+
+        let (mut cap, mut cfg) = match self.open(state.want) {
+            Ok(v) => {
+                state.ever_opened = true;
+                state.startup_attempts = 0;
+                v
+            }
+            Err(e) if !state.ever_opened => {
+                state.startup_attempts += 1;
+                if state.startup_attempts < 8 && !self.slot.is_closed() {
+                    tracing::warn!(attempt = state.startup_attempts, "capture startup failed: {e}; retrying in 100ms");
+                    std::thread::sleep(Duration::from_millis(100));
+                    return EpochOutcome::RetryEpoch;
+                }
                 tracing::error!("capture init failed: {e}");
                 let _ = self.events.send(VideoEvent::Fatal(format!("capture: {e}")));
                 self.slot.close();
-                return;
+                return EpochOutcome::Exit;
+            }
+            Err(e) => {
+                tracing::warn!("capture re-open failed: {e}; retrying in {:?}", state.backoff);
+                std::thread::sleep(state.backoff);
+                state.backoff = (state.backoff * 2).min(Duration::from_secs(1));
+                return EpochOutcome::RetryEpoch;
             }
         };
+
         let mut next_due = Instant::now();
-        let mut backoff = Duration::from_millis(50);
-        let mut last_cursor: Option<(i32, i32, bool)> = None;
-        let mut last_shape_id: u64 = 0;
         let mut have_image = false;
         while !self.slot.is_closed() {
             match self.ctl.try_recv() {
                 Ok(CaptureCmd::SwitchDisplay(i)) => {
                     cap.stop();
-                    want = Some(i);
+                    state.want = Some(i);
                     have_image = false;
-                    match self.open(want) {
+                    match self.open(state.want) {
                         Ok(v) => (cap, cfg) = v,
                         Err(e) => {
                             tracing::warn!("switch to display {i} failed: {e}");
@@ -243,7 +303,7 @@ impl CaptureLoop {
                     let cursor_changed = self.params.draw_cursor != draw_cursor;
                     self.params.max_fps = max_fps;
                     self.params.draw_cursor = draw_cursor;
-                    interval = Duration::from_micros(1_000_000 / max_fps as u64);
+                    state.interval = Duration::from_micros(1_000_000 / max_fps as u64);
                     cfg.max_fps = max_fps;
                     cfg.draw_cursor = draw_cursor;
                     if cursor_changed {
@@ -253,53 +313,48 @@ impl CaptureLoop {
                         }
                     }
                 }
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => {
+                    cap.stop();
+                    return EpochOutcome::Exit;
+                }
                 Err(TryRecvError::Empty) => {}
             }
-            // Pace to max_fps by delaying the *acquire*: the OS accumulates updates, so
-            // the frame we get is the freshest one (no stale-frame drops).
             let now = Instant::now();
             if now < next_due {
                 std::thread::sleep(next_due - now);
             }
             match cap.next_frame(Duration::from_millis(50)) {
                 Ok(Some(frame)) => {
-                    backoff = Duration::from_millis(50);
-                    self.forward_cursor(&frame, &mut last_cursor, &mut last_shape_id);
+                    state.backoff = Duration::from_millis(50);
+                    self.forward_cursor(&frame, &mut state.last_cursor, &mut state.last_shape_id);
                     let cursor_only = frame.dirty_rects.len() == 1
                         && frame.dirty_rects[0].width == 0
                         && frame.dirty_rects[0].height == 0;
                     if cursor_only && have_image {
-                        // Image pixels are unchanged; avoid waking the encoder for cursor motion.
                         continue;
                     }
                     have_image = true;
                     let t = Instant::now();
-                    next_due = (next_due + interval).max(t + interval.mul_f32(0.5));
+                    next_due = (next_due + state.interval).max(t + state.interval.mul_f32(0.5));
                     if !self.slot.put(frame) {
-                        break;
+                        cap.stop();
+                        return EpochOutcome::Exit;
                     }
                 }
-                Ok(None) => {}
-                Err(CoreError::Timeout) => {}
+                Ok(None) | Err(CoreError::Timeout) => {}
                 Err(e) => {
-                    tracing::warn!("capture error: {e}; reinitialising in {backoff:?}");
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    tracing::warn!("capture error: {e}; respawning virgin capture epoch in {:?}", state.backoff);
                     cap.stop();
-                    let restarted = matches!(e, CoreError::Reinit(_)) && cap.start(&cfg).is_ok();
-                    if !restarted {
-                        match self.open(want) {
-                            Ok(v) => (cap, cfg) = v,
-                            Err(e2) => tracing::warn!("capture re-open failed: {e2}"),
-                        }
-                    }
+                    drop(cap);
                     self.slot.command(EncodeCmd::ResetLast);
+                    std::thread::sleep(state.backoff);
+                    state.backoff = (state.backoff * 2).min(Duration::from_secs(1));
+                    return EpochOutcome::RetryEpoch;
                 }
             }
         }
         cap.stop();
-        tracing::debug!("capture thread exit");
+        EpochOutcome::Exit
     }
 
     fn forward_cursor(&self, frame: &CapturedFrame, last: &mut Option<(i32, i32, bool)>, last_shape_id: &mut u64) {
@@ -585,5 +640,86 @@ mod tests {
         assert_eq!(pick_display(&ds, Some(2)).unwrap().index, 2);
         assert_eq!(pick_display(&ds, Some(9)).unwrap().index, 1);
         assert!(pick_display(&[], None).is_none());
+    }
+
+    #[test]
+    fn epoch_threads_retry_startup_and_respawn_on_desktop_switch() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+        use veloxdesk_core_traits::video::CaptureCaps;
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let thread_ids: Arc<Mutex<Vec<ThreadId>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct MockCap {
+            open_idx: usize,
+            slot: LatestSlot<CapturedFrame, EncodeCmd>,
+        }
+        impl FrameCapture for MockCap {
+            fn caps(&self) -> CaptureCaps {
+                CaptureCaps { backend: "mock", ..Default::default() }
+            }
+            fn displays(&self) -> veloxdesk_core_traits::Result<Vec<Display>> {
+                Ok(vec![disp(0, true)])
+            }
+            fn start(&mut self, _cfg: &CaptureConfig) -> veloxdesk_core_traits::Result<()> {
+                if self.open_idx == 0 {
+                    Err(CoreError::AccessDenied("Winlogon startup race".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn next_frame(&mut self, _timeout: Duration) -> veloxdesk_core_traits::Result<Option<CapturedFrame>> {
+                if self.open_idx == 1 {
+                    Err(CoreError::AccessDenied("desktop switched to Winlogon".into()))
+                } else {
+                    self.slot.close();
+                    Ok(None)
+                }
+            }
+            fn stop(&mut self) {}
+        }
+
+        let slot = LatestSlot::new();
+        let (_ctl_tx, ctl_rx) = crossbeam_channel::unbounded();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let opens_f = opens.clone();
+        let tids_f = thread_ids.clone();
+        let slot_f = slot.clone();
+        let factory: Arc<crate::backends::CaptureFactory> = Arc::new(move |_gpu| {
+            tids_f.lock().unwrap().push(std::thread::current().id());
+            let idx = opens_f.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(MockCap { open_idx: idx, slot: slot_f.clone() }))
+        });
+        let cap_loop = CaptureLoop {
+            params: VideoParams {
+                stream_id: 0,
+                display: None,
+                max_fps: 60,
+                bitrate_kbps: 4000,
+                codec: VideoCodec::H264,
+                prefer_hw: false,
+                prefer_gpu: false,
+                draw_cursor: false,
+                idle_fps: 0,
+                parity_percent: 5,
+                ten_bit: false,
+                chroma: ChromaFormat::Yuv420,
+            },
+            factory,
+            slot,
+            ctl: ctl_rx,
+            events: ev_tx,
+        };
+        cap_loop.run();
+
+        let tids = thread_ids.lock().unwrap();
+        assert_eq!(tids.len(), 3, "expected 1 startup retry + 1 desktop switch + 1 final epoch");
+        assert_ne!(tids[0], tids[1], "startup retry must run on a fresh virgin OS thread");
+        assert_ne!(tids[1], tids[2], "desktop switch must respawn on a fresh virgin OS thread");
+        while let Ok(ev) = ev_rx.try_recv() {
+            assert!(!matches!(ev, VideoEvent::Fatal(_)), "transient startup failure must not emit Fatal");
+        }
     }
 }
